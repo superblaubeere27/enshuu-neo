@@ -4,7 +4,7 @@ Training & Validation — Enshuu-Neo
 Features:
   - Custom Dataset/DataLoader for variable-length sequences (padded batching)
   - Loads NPZ files produced by data_pipeline.py
-  - Gaussian NLL loss
+  - Mixture Density Network (MDN) NLL loss (default)
   - Regular validation during training (every N steps)
   - Detailed validation metrics:
       * Alpha error (predicting uncertain when correct) and Beta error (predicting
@@ -33,7 +33,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 
-from model import PlayerPredictionModel, ModelConfig, beta_nll_loss, gaussian_nll_loss, CFG
+from model import (
+    PlayerPredictionModel,
+    ModelConfig,
+    beta_nll_loss,
+    gaussian_nll_loss,
+    mdn_nll_loss,
+    mdn_mixture_mean,
+    mdn_total_uncertainty,
+    CFG,
+)
 
 
 # ============================================================================
@@ -41,7 +50,7 @@ from model import PlayerPredictionModel, ModelConfig, beta_nll_loss, gaussian_nl
 # ============================================================================
 
 MAP_SIZE = 15
-NUM_SCALARS = 25  # scalar features without item embeddings
+NUM_SCALARS = 25  # base scalar features (hand embeddings are added in-model)
 NUM_LABELS = 4
 
 
@@ -54,7 +63,7 @@ class PlayerDataset(Dataset):
       dir/shard_0.npz, dir/shard_1.npz, ...
 
     Each shard NPZ contains:
-      scalar_features  [N, T, 22]       float32
+      scalar_features  [N, T, 25]       float32
       floor_maps       [N, T, 15, 15]   float32
       ceil_maps        [N, T, 15, 15]   float32
       poi_maps         [N, T, 15, 15]   int16
@@ -177,15 +186,12 @@ def collate_fn(batch):
 
 def forward_batch(model: PlayerPredictionModel, batch: dict, device: torch.device):
     """
-    Run the model on a padded batch.
-    For each sample, we only use the last REAL token (not padding).
-
-    Strategy: run the full padded batch through the transformer,
-    then gather the last real token per sample for the prediction head.
+    Run the model on a padded batch and gather last real token per sample.
+    Returns MDN outputs.
     """
     B = batch["scalar_features"].size(0)
     max_len = batch["scalar_features"].size(1)
-    ctx_lens = batch["ctx_len"]  # [B]
+    ctx_lens = batch["ctx_len"].to(device)  # [B]
 
     # Move to device
     scalar_features = batch["scalar_features"].to(device)
@@ -206,22 +212,27 @@ def forward_batch(model: PlayerPredictionModel, batch: dict, device: torch.devic
     pm = poi_maps.reshape(B * T, MAP_SIZE, MAP_SIZE)
     cnn_out = model.spatial_cnn(fm, cm, pm).reshape(B, T, -1)
 
-    item_feat = model.item_embed(main_hand) + model.item_embed(off_hand)
+    main_item = model.item_embed(main_hand)
+    off_item = model.item_embed(off_hand)
+    item_feat = torch.cat([main_item, off_item], dim=-1)
     scalars = torch.cat([scalar_features, item_feat], dim=-1)
     token_feat = model.input_proj(torch.cat([cnn_out, scalars], dim=-1))
 
-    # --- Transformer ---
+    # --- Transformer with key padding mask ---
     head_dim = cfg.tf.d_model // cfg.tf.n_heads
     from model import build_rope_cache
     rope_sin, rope_cos = build_rope_cache(T, head_dim, device, token_feat.dtype)
 
+    positions = torch.arange(T, device=device).unsqueeze(0)  # [1, T]
+    key_padding_mask = positions >= ctx_lens.unsqueeze(1)  # [B, T]
+
     x = token_feat
     for block in model.blocks:
-        x = block(x, rope_sin, rope_cos, model.causal_mask)
+        x = block(x, rope_sin, rope_cos, model.causal_mask, key_padding_mask)
     x = model.ln_final(x)
 
     # Gather last real token per sample
-    last_indices = (ctx_lens - 1).long().to(device)
+    last_indices = (ctx_lens - 1).long()
     last_tokens = x[torch.arange(B, device=device), last_indices]  # [B, d_model]
 
     # --- Prediction Head ---
@@ -231,31 +242,46 @@ def forward_batch(model: PlayerPredictionModel, batch: dict, device: torch.devic
     lt = last_tokens.unsqueeze(1).expand(-1, num_labels, -1)
 
     pred_input = torch.cat([lt, h_enc, gm_emb], dim=-1)
-    raw_mu = model.pred_head_mu(pred_input.reshape(B * num_labels, -1))
-    raw_sigma = model.pred_head_sigma(pred_input.reshape(B * num_labels, -1))
-    
+    pred_hidden = model.pred_backbone(pred_input.reshape(B * num_labels, -1))
 
-    mu = raw_mu.reshape(B, num_labels, 3)
-    log_sigma = raw_sigma.reshape(B, num_labels, 3)
+    k = cfg.head.mixture_components
+    out_dim = cfg.head.output_dim
+    pi_logits = model.pred_head_pi(pred_hidden).reshape(B, num_labels, k)
+    mu = model.pred_head_mu(pred_hidden).reshape(B, num_labels, k, out_dim)
+    log_sigma = model.pred_head_sigma(pred_hidden).reshape(B, num_labels, k, out_dim)
     sigma = F.softplus(log_sigma) + 1e-4
 
-    return mu, sigma
+    return pi_logits, mu, sigma
 
 
 # ============================================================================
 # Validation Metrics
 # ============================================================================
 
+def _compute_loss(loss_fn: str, pi_logits, mu, sigma, targets):
+    if loss_fn == "mdn_nll":
+        return mdn_nll_loss(pi_logits, mu, sigma, targets)
+
+    # For legacy losses we use the mixture mean + total uncertainty
+    point_mu = mdn_mixture_mean(pi_logits, mu)
+    point_sigma = mdn_total_uncertainty(pi_logits, mu, sigma)
+    if loss_fn == "beta_nll":
+        return beta_nll_loss(point_mu, point_sigma, targets)
+    if loss_fn == "gnll":
+        return gaussian_nll_loss(point_mu, point_sigma, targets)
+    raise ValueError(f"Unknown loss function: {loss_fn}")
+
+
 @torch.no_grad()
-def validate(model, dataloader, device, verbose: bool = True, loss_fn: str = "beta_nll"):
+def validate(model, dataloader, device, verbose: bool = True, loss_fn: str = "mdn_nll"):
     """
     Run validation and compute detailed metrics.
 
     Returns dict with:
-      - loss: mean GNLL
-      - accuracy_03, accuracy_1, accuracy_5: fraction of predictions within threshold (per axis avg)
-      - alpha_error: P(sigma > threshold | error < threshold) — "too uncertain when correct"
-      - beta_error: P(sigma < threshold | error > threshold) — "too confident when wrong"
+      - loss: mean validation loss
+      - accuracy_03, accuracy_1, accuracy_5: fraction of predictions within threshold
+      - alpha_error: P(sigma > threshold | error < threshold)
+      - beta_error: P(sigma < threshold | error > threshold)
       - per-horizon breakdowns
     """
     model.eval()
@@ -268,39 +294,37 @@ def validate(model, dataloader, device, verbose: bool = True, loss_fn: str = "be
     n_batches = 0
 
     for batch in dataloader:
-        mu, sigma = forward_batch(model, batch, device)
+        pi_logits, mu_mdn, sigma_mdn = forward_batch(model, batch, device)
         targets = batch["labels"].to(device)
-        loss = beta_nll_loss(mu, sigma, targets) if loss_fn == "beta_nll" else gaussian_nll_loss(mu, sigma, targets)
+        loss = _compute_loss(loss_fn, pi_logits, mu_mdn, sigma_mdn, targets)
 
         total_loss += loss.item()
         n_batches += 1
 
-        all_mu.append(mu.cpu())
-        all_sigma.append(sigma.cpu())
+        point_mu = mdn_mixture_mean(pi_logits, mu_mdn)
+        point_sigma = mdn_total_uncertainty(pi_logits, mu_mdn, sigma_mdn)
+
+        all_mu.append(point_mu.cpu())
+        all_sigma.append(point_sigma.cpu())
         all_targets.append(targets.cpu())
         all_horizons.append(batch["y_horizons"])
 
     if n_batches == 0:
         return {"loss": float("inf")}
 
-    all_mu = torch.cat(all_mu, dim=0)         # [N, 4, 3]
-    all_sigma = torch.cat(all_sigma, dim=0)   # [N, 4, 3]
-    all_targets = torch.cat(all_targets, dim=0)  # [N, 4, 3]
-    all_horizons = torch.cat(all_horizons, dim=0)  # [N, 4]
+    all_mu = torch.cat(all_mu, dim=0)
+    all_sigma = torch.cat(all_sigma, dim=0)
+    all_targets = torch.cat(all_targets, dim=0)
+    all_horizons = torch.cat(all_horizons, dim=0)
 
-    # Flatten to per-prediction level: [N*4, 3]
-    N, L, D = all_mu.shape
     mu_flat = all_mu.reshape(-1, 3)
     sigma_flat = all_sigma.reshape(-1, 3)
     target_flat = all_targets.reshape(-1, 3)
     horizon_flat = all_horizons.reshape(-1)
 
-    # Per-axis absolute error
-    error = (mu_flat - target_flat).abs()  # [N*4, 3]
-    # Euclidean 3D error
-    error_3d = error.norm(dim=-1)  # [N*4]
+    error = (mu_flat - target_flat).abs()
+    error_3d = error.norm(dim=-1)
 
-    # --- Accuracy at thresholds ---
     def accuracy_at(thresh):
         return (error_3d <= thresh).float().mean().item()
 
@@ -308,33 +332,23 @@ def validate(model, dataloader, device, verbose: bool = True, loss_fn: str = "be
     acc_1 = accuracy_at(1.0)
     acc_5 = accuracy_at(5.0)
 
-    # --- Alpha/Beta errors ---
-    # Use the mean sigma across axes as a scalar confidence measure
-    sigma_mean = sigma_flat.mean(dim=-1)  # [N*4]
-
-    # For alpha/beta, we define thresholds:
-    # "correct" = 3D error < 1.0 blocks
-    # "confident" = mean sigma < 1.0
+    sigma_mean = sigma_flat.mean(dim=-1)
     error_thresh = 1.0
     sigma_thresh = 1.0
 
     is_correct = error_3d < error_thresh
     is_confident = sigma_mean < sigma_thresh
 
-    # Alpha error: P(not confident | correct) — model says uncertain when it's actually right
     if is_correct.sum() > 0:
         alpha_error = (~is_confident & is_correct).float().sum().item() / is_correct.sum().item()
     else:
         alpha_error = 0.0
 
-    # Beta error: P(confident | not correct) — model says confident when it's actually wrong
     if (~is_correct).sum() > 0:
         beta_error = (is_confident & ~is_correct).float().sum().item() / (~is_correct).sum().item()
     else:
         beta_error = 0.0
 
-    # --- Per-horizon breakdown ---
-    # Group horizons into intervals: short (1-5), medium (6-10), long (11-15)
     horizon_groups = {
         "Y=1-5 (0.2-1.0s)": (1, 5),
         "Y=6-10 (1.2-2.0s)": (6, 10),
@@ -346,6 +360,7 @@ def validate(model, dataloader, device, verbose: bool = True, loss_fn: str = "be
         mask = (horizon_flat >= lo) & (horizon_flat <= hi)
         if mask.sum() == 0:
             continue
+
         g_error_3d = error_3d[mask]
         g_sigma_mean = sigma_mean[mask]
 
@@ -468,7 +483,7 @@ def train(
     train_loader: DataLoader,
     val_loader: DataLoader,
     device: torch.device,
-    loss_fn: str = "beta_nll",
+    loss_fn: str = "mdn_nll",
     train_target: str = "both",
     epochs: int = 30,
     lr: float = 3e-4,
@@ -515,9 +530,9 @@ def train(
         epoch_steps = 0
 
         for batch_idx, batch in enumerate(train_loader):
-            mu, sigma = forward_batch(model, batch, device)
+            pi_logits, mu_mdn, sigma_mdn = forward_batch(model, batch, device)
             targets = batch["labels"].to(device)
-            loss = beta_nll_loss(mu, sigma, targets) if loss_fn == "beta_nll" else gaussian_nll_loss(mu, sigma, targets)
+            loss = _compute_loss(loss_fn, pi_logits, mu_mdn, sigma_mdn, targets)
 
             optimizer.zero_grad()
             loss.backward()
@@ -554,7 +569,12 @@ def train(
                         "global_step": global_step,
                         "epoch": epoch,
                         "val_loss": best_val_loss,
-                        "config": model.cfg.__dict__,
+                        "config": model.cfg,
+                        "model_size": f"d{model.cfg.tf.d_model}_L{model.cfg.tf.n_layers}_H{model.cfg.tf.n_heads}",
+                        "loss_fn": loss_fn,
+                        "mixture_components": model.cfg.head.mixture_components,
+                        "scalar_feature_dim": model.cfg.embed.base_scalar_features,
+                        "effective_scalar_dim": model.cfg.embed.num_scalar_features,
                     }, save_path)
                     print(f"  New best model saved (val_loss={best_val_loss:.4f})")
                 else:
@@ -579,7 +599,12 @@ def train(
                 "global_step": global_step,
                 "epoch": epoch,
                 "val_loss": best_val_loss,
-                "config": model.cfg.__dict__,
+                "config": model.cfg,
+                "model_size": f"d{model.cfg.tf.d_model}_L{model.cfg.tf.n_layers}_H{model.cfg.tf.n_heads}",
+                "loss_fn": loss_fn,
+                "mixture_components": model.cfg.head.mixture_components,
+                "scalar_feature_dim": model.cfg.embed.base_scalar_features,
+                "effective_scalar_dim": model.cfg.embed.num_scalar_features,
             }, save_path)
             print(f"  New best model saved (val_loss={best_val_loss:.4f})")
 
@@ -591,7 +616,12 @@ def train(
             "global_step": global_step,
             "epoch": epoch,
             "val_loss": val_metrics["loss"],
-            "config": model.cfg.__dict__,
+            "config": model.cfg,
+            "model_size": f"d{model.cfg.tf.d_model}_L{model.cfg.tf.n_layers}_H{model.cfg.tf.n_heads}",
+            "loss_fn": loss_fn,
+            "mixture_components": model.cfg.head.mixture_components,
+            "scalar_feature_dim": model.cfg.embed.base_scalar_features,
+            "effective_scalar_dim": model.cfg.embed.num_scalar_features,
         }, ckpt_path)
 
     print(f"\nTraining complete. Best validation loss: {best_val_loss:.4f}")
@@ -612,7 +642,7 @@ def main():
                         help="Output directory for checkpoints")
     parser.add_argument("--model-size", type=str, choices=["small", "medium", "large"], default="medium")
     parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--loss", type=str, choices=["gnll", "beta_nll"], default="beta_nll")
+    parser.add_argument("--loss", type=str, choices=["mdn_nll", "gnll", "beta_nll"], default="mdn_nll")
     parser.add_argument("--train-target", type=str, choices=["mu", "sigma", "both"], default="both")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=3e-4)

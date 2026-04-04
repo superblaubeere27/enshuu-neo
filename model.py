@@ -10,6 +10,8 @@ Total: ~136K parameters
 """
 
 import math
+from typing import Optional
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -35,7 +37,12 @@ class EmbedConfig:
     item_embed_dim: int = 8
     gamemode_num_categories: int = 8
     gamemode_embed_dim: int = 16
-    num_scalar_features: int = 33
+    base_scalar_features: int = 25
+
+    @property
+    def num_scalar_features(self) -> int:
+        # base scalar features + main-hand embedding + off-hand embedding
+        return self.base_scalar_features + 2 * self.item_embed_dim
 
 @dataclasses.dataclass
 class TransformerConfig:
@@ -50,7 +57,8 @@ class TransformerConfig:
 class HeadConfig:
     horizon_encoding_dim: int = 5
     pred_hidden: int = 128
-    output_dim: int = 6
+    output_dim: int = 3
+    mixture_components: int = 5
 
 @dataclasses.dataclass
 class ModelConfig:
@@ -179,11 +187,12 @@ class TransformerBlock(nn.Module):
             nn.Dropout(cfg.tf.dropout),
         )
 
-    def forward(self, x, rope_sin, rope_cos, causal_mask):
+    def forward(self, x, rope_sin, rope_cos, causal_mask, key_padding_mask: Optional[torch.Tensor] = None):
         """
         x: [B, T, D]
         rope_sin, rope_cos: [1, T, 1, head_dim]
         causal_mask: [T, T] bool — True means MASKED (do not attend)
+        key_padding_mask: [B, T] bool — True means MASKED key position
         """
         B, T, D = x.shape
         h = self.n_heads
@@ -204,7 +213,11 @@ class TransformerBlock(nn.Module):
         v = v.transpose(1, 2)
 
         attn = (q @ k.transpose(-2, -1)) / math.sqrt(hd)
-        attn = attn.masked_fill(causal_mask[:T, :T].unsqueeze(0).unsqueeze(0), float('-inf'))
+        attn_mask = causal_mask[:T, :T].unsqueeze(0).unsqueeze(0)
+        if key_padding_mask is not None:
+            attn_mask = attn_mask | key_padding_mask.unsqueeze(1).unsqueeze(1)
+
+        attn = attn.masked_fill(attn_mask, float('-inf'))
         attn = F.softmax(attn, dim=-1)
         attn = self.attn_drop(attn)
 
@@ -228,10 +241,10 @@ class PlayerPredictionModel(nn.Module):
         # --- Feature Encoder ---
         self.spatial_cnn = SpatialCNN(cfg)
 
-        # Item embeddings (main + off hand, added together)
+        # Item embeddings (main + off hand, concatenated)
         self.item_embed = nn.Embedding(cfg.embed.item_num_categories, cfg.embed.item_embed_dim)
 
-        # Input projection:  cnn_out(32) + scalars(30) = 62 -> d_model(64)
+        # Input projection: cnn_out + (base_scalars + main_item + off_item)
         self.input_proj = nn.Linear(cfg.cnn.cnn_out_dim + cfg.embed.num_scalar_features, cfg.tf.d_model)
 
         # --- Transformer ---
@@ -245,24 +258,20 @@ class PlayerPredictionModel(nn.Module):
         # --- Prediction Head ---
         self.gamemode_embed = nn.Embedding(cfg.embed.gamemode_num_categories, cfg.embed.gamemode_embed_dim)
 
-        pred_in = cfg.tf.d_model + cfg.head.horizon_encoding_dim + cfg.embed.gamemode_embed_dim  # 64+5+16=85
-        
-        self.pred_head_mu = nn.Sequential(
+        pred_in = cfg.tf.d_model + cfg.head.horizon_encoding_dim + cfg.embed.gamemode_embed_dim
+        k = cfg.head.mixture_components
+        out_dim = cfg.head.output_dim
+
+        self.pred_backbone = nn.Sequential(
             nn.Linear(pred_in, cfg.head.pred_hidden),
             nn.GELU(),
             nn.Dropout(cfg.tf.dropout),
             nn.Linear(cfg.head.pred_hidden, 64),
             nn.GELU(),
-            nn.Linear(64, 3),
         )
-        self.pred_head_sigma = nn.Sequential(
-            nn.Linear(pred_in, cfg.head.pred_hidden),
-            nn.GELU(),
-            nn.Dropout(cfg.tf.dropout),
-            nn.Linear(cfg.head.pred_hidden, 64),
-            nn.GELU(),
-            nn.Linear(64, 3),
-        )
+        self.pred_head_pi = nn.Linear(64, k)
+        self.pred_head_mu = nn.Linear(64, k * out_dim)
+        self.pred_head_sigma = nn.Linear(64, k * out_dim)
 
         self._init_weights()
 
@@ -302,40 +311,41 @@ class PlayerPredictionModel(nn.Module):
         floor_maps: torch.Tensor,     # [B, T, 15, 15] float
         ceil_maps: torch.Tensor,      # [B, T, 15, 15] float
         poi_maps: torch.Tensor,       # [B, T, 15, 15] long
-        scalar_features: torch.Tensor, # [B, T, 33] float
+        scalar_features: torch.Tensor, # [B, T, 25] float
         main_hand: torch.Tensor,      # [B, T] long
         off_hand: torch.Tensor,       # [B, T] long
         # Prediction head inputs
         y_horizon: torch.Tensor,      # [B, num_labels] long (1..15)
         game_mode: torch.Tensor,      # [B] long
+        key_padding_mask: Optional[torch.Tensor] = None,  # [B, T] bool
     ):
         """
         Returns:
-            mu:    [B, num_labels, 3]  — predicted delta position (view-relative XYZ)
-            sigma: [B, num_labels, 3]  — predicted standard deviation
+            pi_logits: [B, num_labels, K]     — mixture logits
+            mu:        [B, num_labels, K, 3]  — predicted delta position means
+            sigma:     [B, num_labels, K, 3]  — predicted std-devs
         """
         B, T = floor_maps.shape[:2]
         num_labels = y_horizon.shape[1]
+        k = self.cfg.head.mixture_components
+        out_dim = self.cfg.head.output_dim
 
         # --- Feature encoding (per token) ---
-        # Flatten batch and time for CNN
         fm = floor_maps.reshape(B * T, 15, 15)
         cm = ceil_maps.reshape(B * T, 15, 15)
         pm = poi_maps.reshape(B * T, 15, 15)
-        cnn_out = self.spatial_cnn(fm, cm, pm)  # [B*T, 32]
-        cnn_out = cnn_out.reshape(B, T, -1)     # [B, T, 32]
+        cnn_out = self.spatial_cnn(fm, cm, pm)
+        cnn_out = cnn_out.reshape(B, T, -1)
 
-        # Item embeddings (added)
-        item_feat = self.item_embed(main_hand) + self.item_embed(off_hand)  # [B, T, 8]
+        # Item embeddings (concatenated)
+        main_item = self.item_embed(main_hand)
+        off_item = self.item_embed(off_hand)
+        item_feat = torch.cat([main_item, off_item], dim=-1)
 
-        # Build scalar tensor: the caller packs everything except items into scalar_features.
-        # Items are part of the 30 scalars — we replace the last 8 dims with the item embedding.
-        # Actually, let's keep it clean: scalar_features has 22 dims, item adds 8 = 30 total.
-        scalars = torch.cat([scalar_features, item_feat], dim=-1)  # [B, T, 25+8=33]
+        scalars = torch.cat([scalar_features, item_feat], dim=-1)
 
-        # Concatenate and project
-        token_feat = torch.cat([cnn_out, scalars], dim=-1)  # [B, T, 62]
-        token_feat = self.input_proj(token_feat)             # [B, T, 64]
+        token_feat = torch.cat([cnn_out, scalars], dim=-1)
+        token_feat = self.input_proj(token_feat)
 
         # --- Transformer ---
         head_dim = self.cfg.tf.d_model // self.cfg.tf.n_heads
@@ -343,33 +353,29 @@ class PlayerPredictionModel(nn.Module):
 
         x = token_feat
         for block in self.blocks:
-            x = block(x, rope_sin, rope_cos, self.causal_mask)
+            x = block(x, rope_sin, rope_cos, self.causal_mask, key_padding_mask)
         x = self.ln_final(x)
 
-        # Take the last token representation
-        last_token = x[:, -1, :]  # [B, 64]
+        # Take the last token representation (for non-padded input path)
+        last_token = x[:, -1, :]
 
         # --- Prediction Head (run for each label) ---
-        # Horizon encoding
-        h_enc = self.encode_horizon(y_horizon)  # [B, L, 5]
+        h_enc = self.encode_horizon(y_horizon)
 
-        # Game mode embedding
-        gm_emb = self.gamemode_embed(game_mode)  # [B, 16]
-        gm_emb = gm_emb.unsqueeze(1).expand(-1, num_labels, -1)  # [B, L, 16]
+        gm_emb = self.gamemode_embed(game_mode)
+        gm_emb = gm_emb.unsqueeze(1).expand(-1, num_labels, -1)
 
-        # Expand last_token for all labels
-        lt = last_token.unsqueeze(1).expand(-1, num_labels, -1)  # [B, L, 64]
+        lt = last_token.unsqueeze(1).expand(-1, num_labels, -1)
 
-        # Concatenate and predict
-        pred_input = torch.cat([lt, h_enc, gm_emb], dim=-1)  # [B, L, 85]
-        pred_input_flat = pred_input.reshape(B * num_labels, -1)
-        raw_mu = self.pred_head_mu(pred_input_flat)
-        raw_sigma = self.pred_head_sigma(pred_input_flat)
-        mu = raw_mu.reshape(B, num_labels, 3)
-        log_sigma = raw_sigma.reshape(B, num_labels, 3)
-        sigma = F.softplus(log_sigma) + 0.1 + 1e-4  # ensure positive, add a minimum
+        pred_input = torch.cat([lt, h_enc, gm_emb], dim=-1)
+        pred_hidden = self.pred_backbone(pred_input.reshape(B * num_labels, -1))
 
-        return mu, sigma
+        pi_logits = self.pred_head_pi(pred_hidden).reshape(B, num_labels, k)
+        mu = self.pred_head_mu(pred_hidden).reshape(B, num_labels, k, out_dim)
+        log_sigma = self.pred_head_sigma(pred_hidden).reshape(B, num_labels, k, out_dim)
+        sigma = F.softplus(log_sigma) + 1e-4
+
+        return pi_logits, mu, sigma
 
 
 # ---------------------------------------------------------------------------
@@ -399,6 +405,45 @@ def gaussian_nll_loss(mu, sigma, target):
     return nll.mean()
 
 
+def mdn_nll_loss(pi_logits, mu, sigma, target):
+    """
+    Mixture Density Network negative log-likelihood.
+
+    pi_logits: [B, L, K]
+    mu:        [B, L, K, 3]
+    sigma:     [B, L, K, 3]
+    target:    [B, L, 3]
+    """
+    target_expanded = target.unsqueeze(2)  # [B, L, 1, 3]
+    var = sigma ** 2
+
+    comp_log_prob = -0.5 * (
+        torch.log(2 * torch.pi * var) + (target_expanded - mu) ** 2 / var
+    ).sum(dim=-1)  # [B, L, K]
+
+    log_mix = F.log_softmax(pi_logits, dim=-1)
+    log_prob = torch.logsumexp(log_mix + comp_log_prob, dim=-1)  # [B, L]
+    return (-log_prob).mean()
+
+
+def mdn_mixture_mean(pi_logits, mu):
+    """Return E[x] under mixture; shape [B, L, 3]."""
+    weights = F.softmax(pi_logits, dim=-1).unsqueeze(-1)  # [B, L, K, 1]
+    return (weights * mu).sum(dim=2)
+
+
+def mdn_total_uncertainty(pi_logits, mu, sigma):
+    """
+    Total predictive std-dev per axis from MDN.
+    Returns [B, L, 3].
+    """
+    weights = F.softmax(pi_logits, dim=-1).unsqueeze(-1)  # [B, L, K, 1]
+    mean = (weights * mu).sum(dim=2, keepdim=True)  # [B, L, 1, 3]
+    second_moment = (weights * (sigma ** 2 + mu ** 2)).sum(dim=2)
+    var = torch.clamp(second_moment - mean.squeeze(2) ** 2, min=1e-8)
+    return torch.sqrt(var)
+
+
 # ---------------------------------------------------------------------------
 # Quick sanity check
 # ---------------------------------------------------------------------------
@@ -411,18 +456,18 @@ if __name__ == '__main__':
 
     # Dummy forward pass
     B, T, L = 4, 20, 4
-    mu, sigma = model(
+    pi, mu, sigma = model(
         floor_maps=torch.randn(B, T, 15, 15),
         ceil_maps=torch.randn(B, T, 15, 15),
         poi_maps=torch.randint(0, 20, (B, T, 15, 15)),
-        scalar_features=torch.randn(B, T, 22),
+        scalar_features=torch.randn(B, T, 25),
         main_hand=torch.randint(0, 16, (B, T)),
         off_hand=torch.randint(0, 16, (B, T)),
         y_horizon=torch.randint(1, 16, (B, L)),
         game_mode=torch.randint(0, 8, (B,)),
     )
-    print(f"mu shape: {mu.shape}, sigma shape: {sigma.shape}")
+    print(f"pi shape: {pi.shape}, mu shape: {mu.shape}, sigma shape: {sigma.shape}")
 
     target = torch.randn(B, L, 3)
-    loss = gaussian_nll_loss(mu, sigma, target)
+    loss = mdn_nll_loss(pi, mu, sigma, target)
     print(f"Loss: {loss.item():.4f}")

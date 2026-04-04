@@ -21,14 +21,14 @@ Training and inference operate at 5 Hz (every 4th tick) to reduce redundancy and
   - direction (normalized X,Y,Z vector)
   - distance to the arrow
 - mainHandCategory + offHandCategory
-  - both should be resolved by an 8 wide embedding and added together
+  - both should be resolved by 8 wide embeddings and concatenated
 ## 2.3 Prediction Head inputs
 - Feature encoder output
 - prediction horizon (Y from 1 to 15 time frames; what time point in future should be predicted?)
 - game mode (a 16 wide embedding) for the game mode of the current frame
 # 3. Rough architecture
 - Feature Encoder (a Transformer) using RoPE
-- A Prediction Head (Query MLP)
-- output my (predicted position) and delta (log-variance, transformed into standard deviation via softplus)
-- Loss GNLL
+- A Prediction Head (Query MLP) with MDN outputs
+- output mixture logits, K component means, and K component std-devs (via softplus)
+- Loss MDN-NLL (supports multimodal futures)
 
