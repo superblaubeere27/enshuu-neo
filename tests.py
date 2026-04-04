@@ -53,6 +53,7 @@ def make_raw_dataframe(n_players=2, n_ticks=200, seed=42):
                 "isSwinging": (t % 30 == 0),
                 "wasHit": (t % 50 == 0),
                 "closestArrowX": 0.0, "closestArrowY": 0.0, "closestArrowZ": 0.0,
+                "accel_x": 0.0, "accel_y": 0.0, "accel_z": 0.0,
                 "mainHandCategory": rng.integers(0, 10),
                 "offHandCategory": 0,
                 "floorMap": floor_map,
@@ -70,7 +71,7 @@ class TestModel:
     """Tests for model.py"""
 
     def test_import(self):
-        from model import PlayerPredictionModel, ModelConfig, gaussian_nll_loss
+        from model import PlayerPredictionModel, ModelConfig, beta_nll_loss
         assert PlayerPredictionModel is not None
 
     def test_param_count(self):
@@ -92,7 +93,7 @@ class TestModel:
             floor_maps=torch.randn(B, T, 15, 15),
             ceil_maps=torch.randn(B, T, 15, 15),
             poi_maps=torch.randint(0, 20, (B, T, 15, 15)),
-            scalar_features=torch.randn(B, T, 22),
+            scalar_features=torch.randn(B, T, 25),
             main_hand=torch.randint(0, 16, (B, T)),
             off_hand=torch.randint(0, 16, (B, T)),
             y_horizon=torch.randint(1, 16, (B, L)),
@@ -112,7 +113,7 @@ class TestModel:
             floor_maps=torch.randn(B, T, 15, 15),
             ceil_maps=torch.randn(B, T, 15, 15),
             poi_maps=torch.randint(0, 20, (B, T, 15, 15)),
-            scalar_features=torch.randn(B, T, 22),
+            scalar_features=torch.randn(B, T, 25),
             main_hand=torch.randint(0, 16, (B, T)),
             off_hand=torch.randint(0, 16, (B, T)),
             y_horizon=torch.randint(1, 16, (B, L)),
@@ -121,7 +122,7 @@ class TestModel:
         assert (sigma > 0).all(), "Sigma must be strictly positive"
 
     def test_loss_finite(self):
-        from model import PlayerPredictionModel, ModelConfig, gaussian_nll_loss
+        from model import PlayerPredictionModel, ModelConfig, beta_nll_loss
         cfg = ModelConfig()
         model = PlayerPredictionModel(cfg)
 
@@ -130,18 +131,18 @@ class TestModel:
             floor_maps=torch.randn(B, T, 15, 15),
             ceil_maps=torch.randn(B, T, 15, 15),
             poi_maps=torch.randint(0, 20, (B, T, 15, 15)),
-            scalar_features=torch.randn(B, T, 22),
+            scalar_features=torch.randn(B, T, 25),
             main_hand=torch.randint(0, 16, (B, T)),
             off_hand=torch.randint(0, 16, (B, T)),
             y_horizon=torch.randint(1, 16, (B, L)),
             game_mode=torch.randint(0, 8, (B,)),
         )
         target = torch.randn(B, L, 3)
-        loss = gaussian_nll_loss(mu, sigma, target)
+        loss = beta_nll_loss(mu, sigma, target)
         assert torch.isfinite(loss), f"Loss is not finite: {loss}"
 
     def test_loss_backward(self):
-        from model import PlayerPredictionModel, ModelConfig, gaussian_nll_loss
+        from model import PlayerPredictionModel, ModelConfig, beta_nll_loss
         cfg = ModelConfig()
         model = PlayerPredictionModel(cfg)
 
@@ -150,14 +151,14 @@ class TestModel:
             floor_maps=torch.randn(B, T, 15, 15),
             ceil_maps=torch.randn(B, T, 15, 15),
             poi_maps=torch.randint(0, 20, (B, T, 15, 15)),
-            scalar_features=torch.randn(B, T, 22),
+            scalar_features=torch.randn(B, T, 25),
             main_hand=torch.randint(0, 16, (B, T)),
             off_hand=torch.randint(0, 16, (B, T)),
             y_horizon=torch.randint(1, 16, (B, L)),
             game_mode=torch.randint(0, 8, (B,)),
         )
         target = torch.randn(B, L, 3)
-        loss = gaussian_nll_loss(mu, sigma, target)
+        loss = beta_nll_loss(mu, sigma, target)
         loss.backward()
 
         # Check gradients exist on at least some parameters
@@ -178,7 +179,7 @@ class TestModel:
                 floor_maps=torch.randn(B, T, 15, 15),
                 ceil_maps=torch.randn(B, T, 15, 15),
                 poi_maps=torch.randint(0, 20, (B, T, 15, 15)),
-                scalar_features=torch.randn(B, T, 22),
+                scalar_features=torch.randn(B, T, 25),
                 main_hand=torch.randint(0, 16, (B, T)),
                 off_hand=torch.randint(0, 16, (B, T)),
                 y_horizon=torch.randint(1, 16, (B, L)),
@@ -265,7 +266,7 @@ class TestDataPipeline:
 
         n = processed["n_frames"]
         assert n == len(seq)
-        assert processed["scalar_features"].shape == (n, 22)
+        assert processed["scalar_features"].shape == (n, 25)
         assert processed["floor_maps"].shape == (n, 15, 15)
         assert processed["ceil_maps"].shape == (n, 15, 15)
         assert processed["poi_maps"].shape == (n, 15, 15)
@@ -302,7 +303,7 @@ class TestDataPipeline:
             "posY": np.zeros(n),
             "posZ": np.zeros(n),
             "n_frames": n,
-            "scalar_features": np.zeros((n, 22)),
+            "scalar_features": np.zeros((n, 25)),
             "floor_maps": np.zeros((n, 15, 15)),
             "ceil_maps": np.zeros((n, 15, 15)),
             "poi_maps": np.zeros((n, 15, 15), dtype=np.int64),
@@ -335,7 +336,7 @@ class TestDataPipeline:
 
         assert len(samples) > 0
         s = samples[0]
-        assert s["scalar_features"].shape[1] == 22
+        assert s["scalar_features"].shape[1] == 25
         assert s["y_horizons"].shape == (4,)
         assert s["labels"].shape == (4, 3)
         assert 10 <= s["ctx_len"] <= 50
@@ -409,7 +410,7 @@ class TestTraining:
         N = n_samples
         T = max_ctx
 
-        scalar_features = rng.standard_normal((N, T, 22)).astype(np.float32)
+        scalar_features = rng.standard_normal((N, T, 25)).astype(np.float32)
         floor_maps = rng.standard_normal((N, T, 15, 15)).astype(np.float32)
         ceil_maps = rng.standard_normal((N, T, 15, 15)).astype(np.float32)
         poi_maps = rng.integers(0, 20, (N, T, 15, 15)).astype(np.int16)
@@ -451,7 +452,7 @@ class TestTraining:
             ds = PlayerDataset(split_dir)
             item = ds[0]
             ctx_len = item["ctx_len"]
-            assert item["scalar_features"].shape == (ctx_len, 22)
+            assert item["scalar_features"].shape == (ctx_len, 25)
             assert item["floor_maps"].shape == (ctx_len, 15, 15)
             assert item["y_horizons"].shape == (4,)
             assert item["labels"].shape == (4, 3)
@@ -536,7 +537,7 @@ class TestTraining:
         """Run a single training step to ensure the full pipeline works."""
         from torch.utils.data import DataLoader
         from train import PlayerDataset, collate_fn, forward_batch
-        from model import PlayerPredictionModel, ModelConfig, gaussian_nll_loss
+        from model import PlayerPredictionModel, ModelConfig, beta_nll_loss
 
         with tempfile.TemporaryDirectory() as tmpdir:
             split_dir = self._make_npz_dir(tmpdir, n_samples=8)
@@ -550,7 +551,7 @@ class TestTraining:
             batch = next(iter(loader))
             mu, sigma = forward_batch(model, batch, torch.device("cpu"))
             targets = batch["labels"]
-            loss = gaussian_nll_loss(mu, sigma, targets)
+            loss = beta_nll_loss(mu, sigma, targets)
 
             initial_loss = loss.item()
             optimizer.zero_grad()
@@ -559,5 +560,5 @@ class TestTraining:
 
             # Run again — loss should be different (model updated)
             mu2, sigma2 = forward_batch(model, batch, torch.device("cpu"))
-            loss2 = gaussian_nll_loss(mu2, sigma2, targets)
+            loss2 = beta_nll_loss(mu2, sigma2, targets)
             assert loss2.item() != initial_loss, "Loss should change after optimizer step"

@@ -33,7 +33,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 
-from model import PlayerPredictionModel, ModelConfig, gaussian_nll_loss, CFG
+from model import PlayerPredictionModel, ModelConfig, beta_nll_loss, gaussian_nll_loss, CFG
 
 
 # ============================================================================
@@ -41,7 +41,7 @@ from model import PlayerPredictionModel, ModelConfig, gaussian_nll_loss, CFG
 # ============================================================================
 
 MAP_SIZE = 15
-NUM_SCALARS = 22  # scalar features without item embeddings
+NUM_SCALARS = 25  # scalar features without item embeddings
 NUM_LABELS = 4
 
 
@@ -211,7 +211,7 @@ def forward_batch(model: PlayerPredictionModel, batch: dict, device: torch.devic
     token_feat = model.input_proj(torch.cat([cnn_out, scalars], dim=-1))
 
     # --- Transformer ---
-    head_dim = cfg.d_model // cfg.n_heads
+    head_dim = cfg.tf.d_model // cfg.tf.n_heads
     from model import build_rope_cache
     rope_sin, rope_cos = build_rope_cache(T, head_dim, device, token_feat.dtype)
 
@@ -231,11 +231,12 @@ def forward_batch(model: PlayerPredictionModel, batch: dict, device: torch.devic
     lt = last_tokens.unsqueeze(1).expand(-1, num_labels, -1)
 
     pred_input = torch.cat([lt, h_enc, gm_emb], dim=-1)
-    raw_out = model.pred_head(pred_input.reshape(B * num_labels, -1))
-    raw_out = raw_out.reshape(B, num_labels, 6)
+    raw_mu = model.pred_head_mu(pred_input.reshape(B * num_labels, -1))
+    raw_sigma = model.pred_head_sigma(pred_input.reshape(B * num_labels, -1))
+    
 
-    mu = raw_out[:, :, :3]
-    log_sigma = raw_out[:, :, 3:]
+    mu = raw_mu.reshape(B, num_labels, 3)
+    log_sigma = raw_sigma.reshape(B, num_labels, 3)
     sigma = F.softplus(log_sigma) + 1e-4
 
     return mu, sigma
@@ -246,7 +247,7 @@ def forward_batch(model: PlayerPredictionModel, batch: dict, device: torch.devic
 # ============================================================================
 
 @torch.no_grad()
-def validate(model, dataloader, device, verbose: bool = True):
+def validate(model, dataloader, device, verbose: bool = True, loss_fn: str = "beta_nll"):
     """
     Run validation and compute detailed metrics.
 
@@ -269,7 +270,7 @@ def validate(model, dataloader, device, verbose: bool = True):
     for batch in dataloader:
         mu, sigma = forward_batch(model, batch, device)
         targets = batch["labels"].to(device)
-        loss = gaussian_nll_loss(mu, sigma, targets)
+        loss = beta_nll_loss(mu, sigma, targets) if loss_fn == "beta_nll" else gaussian_nll_loss(mu, sigma, targets)
 
         total_loss += loss.item()
         n_batches += 1
@@ -467,6 +468,8 @@ def train(
     train_loader: DataLoader,
     val_loader: DataLoader,
     device: torch.device,
+    loss_fn: str = "beta_nll",
+    train_target: str = "both",
     epochs: int = 30,
     lr: float = 3e-4,
     weight_decay: float = 1e-4,
@@ -475,6 +478,15 @@ def train(
     grad_clip: float = 1.0,
 ):
     os.makedirs(output_dir, exist_ok=True)
+    
+    # Freeze heads based on train_target
+    if train_target == "mu":
+        for param in model.pred_head_sigma.parameters():
+            param.requires_grad = False
+    elif train_target == "sigma":
+        for param in model.pred_head_mu.parameters():
+            param.requires_grad = False
+
     model.to(device)
     model.train()
 
@@ -495,7 +507,7 @@ def train(
 
     # Initial validation
     print("--- Initial Validation ---")
-    val_metrics = validate(model, val_loader, device)
+    val_metrics = validate(model, val_loader, device, loss_fn=loss_fn)
 
     for epoch in range(1, epochs + 1):
         epoch_start = time.time()
@@ -505,7 +517,7 @@ def train(
         for batch_idx, batch in enumerate(train_loader):
             mu, sigma = forward_batch(model, batch, device)
             targets = batch["labels"].to(device)
-            loss = gaussian_nll_loss(mu, sigma, targets)
+            loss = beta_nll_loss(mu, sigma, targets) if loss_fn == "beta_nll" else gaussian_nll_loss(mu, sigma, targets)
 
             optimizer.zero_grad()
             loss.backward()
@@ -531,7 +543,7 @@ def train(
             # Periodic validation
             if global_step % val_every_steps == 0:
                 print(f"\n--- Validation at step {global_step} ---")
-                val_metrics = validate(model, val_loader, device)
+                val_metrics = validate(model, val_loader, device, loss_fn=loss_fn)
 
                 if val_metrics["loss"] < best_val_loss:
                     best_val_loss = val_metrics["loss"]
@@ -556,7 +568,7 @@ def train(
 
         # Epoch-end validation
         print(f"\n--- Epoch {epoch} Validation ---")
-        val_metrics = validate(model, val_loader, device)
+        val_metrics = validate(model, val_loader, device, loss_fn=loss_fn)
 
         if val_metrics["loss"] < best_val_loss:
             best_val_loss = val_metrics["loss"]
@@ -598,7 +610,10 @@ def main():
                         help="Path to test NPZ directory")
     parser.add_argument("--output", default="./checkpoints",
                         help="Output directory for checkpoints")
+    parser.add_argument("--model-size", type=str, choices=["small", "medium", "large"], default="medium")
     parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--loss", type=str, choices=["gnll", "beta_nll"], default="beta_nll")
+    parser.add_argument("--train-target", type=str, choices=["mu", "sigma", "both"], default="both")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
@@ -636,7 +651,8 @@ def main():
     )
 
     # Model
-    cfg = ModelConfig()
+    from model import get_config
+    cfg = get_config(args.model_size)
     model = PlayerPredictionModel(cfg)
     total_params = sum(p.numel() for p in model.parameters())
     print(f"Model parameters: {total_params:,}")
@@ -650,7 +666,7 @@ def main():
               f"step {ckpt.get('global_step', '?')}")
 
     # Train
-    train(
+    train(loss_fn=args.loss, train_target=args.train_target,
         model=model,
         train_loader=train_loader,
         val_loader=val_loader,

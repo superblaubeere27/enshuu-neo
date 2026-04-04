@@ -19,38 +19,77 @@ import torch.nn.functional as F
 # Hyperparameter config
 # ---------------------------------------------------------------------------
 
-class ModelConfig:
-    # Spatial CNN
+import dataclasses
+
+@dataclasses.dataclass
+class CNNConfig:
     map_size: int = 15
     poi_num_categories: int = 20
-    poi_embed_dim: int = 6  # per-cell POI embedding width
-    cnn_channels: list = [8, 16, 32, 32]  # input(8) -> 16 -> 32 -> 32
+    poi_embed_dim: int = 6
+    cnn_channels: list = dataclasses.field(default_factory=lambda: [8, 16, 32, 32])
     cnn_out_dim: int = 32
 
-    # Item / game mode embeddings
+@dataclasses.dataclass
+class EmbedConfig:
     item_num_categories: int = 16
     item_embed_dim: int = 8
     gamemode_num_categories: int = 8
     gamemode_embed_dim: int = 16
+    num_scalar_features: int = 33
 
-    # Scalar feature count (see _build_scalar below)
-    num_scalar_features: int = 30
-
-    # Transformer
+@dataclasses.dataclass
+class TransformerConfig:
     d_model: int = 64
     n_heads: int = 4
     n_layers: int = 4
     ffn_dim: int = 192
     dropout: float = 0.1
-    max_seq_len: int = 64  # slightly above 50 for safety
+    max_seq_len: int = 64
 
-    # Prediction head
-    horizon_encoding_dim: int = 5  # 1 normalised + 4 sin/cos
+@dataclasses.dataclass
+class HeadConfig:
+    horizon_encoding_dim: int = 5
     pred_hidden: int = 128
-    output_dim: int = 6  # 3 mu + 3 log_sigma
+    output_dim: int = 6
+
+@dataclasses.dataclass
+class ModelConfig:
+    cnn: CNNConfig = dataclasses.field(default_factory=CNNConfig)
+    embed: EmbedConfig = dataclasses.field(default_factory=EmbedConfig)
+    tf: TransformerConfig = dataclasses.field(default_factory=TransformerConfig)
+    head: HeadConfig = dataclasses.field(default_factory=HeadConfig)
+    
+    # Aliases for backward compatibility in some places if needed, but we'll update the usages.
 
 
-CFG = ModelConfig()
+CONFIG_SMALL = {
+    "cnn": {"cnn_channels": [8, 16, 32, 32], "cnn_out_dim": 32},
+    "tf": {"d_model": 64, "n_heads": 4, "n_layers": 4, "ffn_dim": 192},
+}
+
+CONFIG_MEDIUM = {
+    "cnn": {"cnn_channels": [8, 32, 64, 64], "cnn_out_dim": 64},
+    "tf": {"d_model": 128, "n_heads": 8, "n_layers": 6, "ffn_dim": 512},
+}
+
+CONFIG_LARGE = {
+    "cnn": {"cnn_channels": [8, 64, 128, 128], "cnn_out_dim": 128},
+    "tf": {"d_model": 256, "n_heads": 8, "n_layers": 8, "ffn_dim": 1024},
+}
+
+def get_config(name="small") -> ModelConfig:
+    cfg = ModelConfig()
+    mapping = {"small": CONFIG_SMALL, "medium": CONFIG_MEDIUM, "large": CONFIG_LARGE}
+    if name.lower() not in mapping:
+        return cfg
+    d = mapping[name.lower()]
+    for k, v in d["cnn"].items():
+        setattr(cfg.cnn, k, v)
+    for k, v in d["tf"].items():
+        setattr(cfg.tf, k, v)
+    return cfg
+
+CFG = get_config('small')
 
 
 # ---------------------------------------------------------------------------
@@ -81,8 +120,8 @@ def apply_rope(x: torch.Tensor, sin: torch.Tensor, cos: torch.Tensor):
 class SpatialCNN(nn.Module):
     def __init__(self, cfg: ModelConfig = CFG):
         super().__init__()
-        self.poi_embed = nn.Embedding(cfg.poi_num_categories, cfg.poi_embed_dim)
-        ch = cfg.cnn_channels
+        self.poi_embed = nn.Embedding(cfg.cnn.poi_num_categories, cfg.cnn.poi_embed_dim)
+        ch = cfg.cnn.cnn_channels
         # in_channels = 1(floor) + 1(ceil) + 6(poi_embed) = 8
         self.conv1 = nn.Conv2d(ch[0], ch[1], 3, stride=2, padding=1)
         self.bn1 = nn.BatchNorm2d(ch[1])
@@ -122,22 +161,22 @@ class SpatialCNN(nn.Module):
 class TransformerBlock(nn.Module):
     def __init__(self, cfg: ModelConfig = CFG):
         super().__init__()
-        self.d_model = cfg.d_model
-        self.n_heads = cfg.n_heads
-        self.head_dim = cfg.d_model // cfg.n_heads
+        self.d_model = cfg.tf.d_model
+        self.n_heads = cfg.tf.n_heads
+        self.head_dim = cfg.tf.d_model // cfg.tf.n_heads
 
-        self.ln1 = nn.LayerNorm(cfg.d_model)
-        self.qkv = nn.Linear(cfg.d_model, 3 * cfg.d_model, bias=False)
-        self.out_proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
-        self.attn_drop = nn.Dropout(cfg.dropout)
+        self.ln1 = nn.LayerNorm(cfg.tf.d_model)
+        self.qkv = nn.Linear(cfg.tf.d_model, 3 * cfg.tf.d_model, bias=False)
+        self.out_proj = nn.Linear(cfg.tf.d_model, cfg.tf.d_model, bias=False)
+        self.attn_drop = nn.Dropout(cfg.tf.dropout)
 
-        self.ln2 = nn.LayerNorm(cfg.d_model)
+        self.ln2 = nn.LayerNorm(cfg.tf.d_model)
         self.ffn = nn.Sequential(
-            nn.Linear(cfg.d_model, cfg.ffn_dim),
+            nn.Linear(cfg.tf.d_model, cfg.tf.ffn_dim),
             nn.GELU(),
-            nn.Dropout(cfg.dropout),
-            nn.Linear(cfg.ffn_dim, cfg.d_model),
-            nn.Dropout(cfg.dropout),
+            nn.Dropout(cfg.tf.dropout),
+            nn.Linear(cfg.tf.ffn_dim, cfg.tf.d_model),
+            nn.Dropout(cfg.tf.dropout),
         )
 
     def forward(self, x, rope_sin, rope_cos, causal_mask):
@@ -190,30 +229,39 @@ class PlayerPredictionModel(nn.Module):
         self.spatial_cnn = SpatialCNN(cfg)
 
         # Item embeddings (main + off hand, added together)
-        self.item_embed = nn.Embedding(cfg.item_num_categories, cfg.item_embed_dim)
+        self.item_embed = nn.Embedding(cfg.embed.item_num_categories, cfg.embed.item_embed_dim)
 
         # Input projection:  cnn_out(32) + scalars(30) = 62 -> d_model(64)
-        self.input_proj = nn.Linear(cfg.cnn_out_dim + cfg.num_scalar_features, cfg.d_model)
+        self.input_proj = nn.Linear(cfg.cnn.cnn_out_dim + cfg.embed.num_scalar_features, cfg.tf.d_model)
 
         # --- Transformer ---
-        self.blocks = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_layers)])
-        self.ln_final = nn.LayerNorm(cfg.d_model)
+        self.blocks = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.tf.n_layers)])
+        self.ln_final = nn.LayerNorm(cfg.tf.d_model)
 
         # Pre-compute causal mask (upper-triangular = True -> masked)
-        mask = torch.triu(torch.ones(cfg.max_seq_len, cfg.max_seq_len, dtype=torch.bool), diagonal=1)
+        mask = torch.triu(torch.ones(cfg.tf.max_seq_len, cfg.tf.max_seq_len, dtype=torch.bool), diagonal=1)
         self.register_buffer('causal_mask', mask)
 
         # --- Prediction Head ---
-        self.gamemode_embed = nn.Embedding(cfg.gamemode_num_categories, cfg.gamemode_embed_dim)
+        self.gamemode_embed = nn.Embedding(cfg.embed.gamemode_num_categories, cfg.embed.gamemode_embed_dim)
 
-        pred_in = cfg.d_model + cfg.horizon_encoding_dim + cfg.gamemode_embed_dim  # 64+5+16=85
-        self.pred_head = nn.Sequential(
-            nn.Linear(pred_in, cfg.pred_hidden),
+        pred_in = cfg.tf.d_model + cfg.head.horizon_encoding_dim + cfg.embed.gamemode_embed_dim  # 64+5+16=85
+        
+        self.pred_head_mu = nn.Sequential(
+            nn.Linear(pred_in, cfg.head.pred_hidden),
             nn.GELU(),
-            nn.Dropout(cfg.dropout),
-            nn.Linear(cfg.pred_hidden, 64),
+            nn.Dropout(cfg.tf.dropout),
+            nn.Linear(cfg.head.pred_hidden, 64),
             nn.GELU(),
-            nn.Linear(64, cfg.output_dim),
+            nn.Linear(64, 3),
+        )
+        self.pred_head_sigma = nn.Sequential(
+            nn.Linear(pred_in, cfg.head.pred_hidden),
+            nn.GELU(),
+            nn.Dropout(cfg.tf.dropout),
+            nn.Linear(cfg.head.pred_hidden, 64),
+            nn.GELU(),
+            nn.Linear(64, 3),
         )
 
         self._init_weights()
@@ -254,7 +302,7 @@ class PlayerPredictionModel(nn.Module):
         floor_maps: torch.Tensor,     # [B, T, 15, 15] float
         ceil_maps: torch.Tensor,      # [B, T, 15, 15] float
         poi_maps: torch.Tensor,       # [B, T, 15, 15] long
-        scalar_features: torch.Tensor, # [B, T, 30] float
+        scalar_features: torch.Tensor, # [B, T, 33] float
         main_hand: torch.Tensor,      # [B, T] long
         off_hand: torch.Tensor,       # [B, T] long
         # Prediction head inputs
@@ -283,14 +331,14 @@ class PlayerPredictionModel(nn.Module):
         # Build scalar tensor: the caller packs everything except items into scalar_features.
         # Items are part of the 30 scalars — we replace the last 8 dims with the item embedding.
         # Actually, let's keep it clean: scalar_features has 22 dims, item adds 8 = 30 total.
-        scalars = torch.cat([scalar_features, item_feat], dim=-1)  # [B, T, 22+8=30]
+        scalars = torch.cat([scalar_features, item_feat], dim=-1)  # [B, T, 25+8=33]
 
         # Concatenate and project
         token_feat = torch.cat([cnn_out, scalars], dim=-1)  # [B, T, 62]
         token_feat = self.input_proj(token_feat)             # [B, T, 64]
 
         # --- Transformer ---
-        head_dim = self.cfg.d_model // self.cfg.n_heads
+        head_dim = self.cfg.tf.d_model // self.cfg.tf.n_heads
         rope_sin, rope_cos = build_rope_cache(T, head_dim, token_feat.device, token_feat.dtype)
 
         x = token_feat
@@ -315,11 +363,10 @@ class PlayerPredictionModel(nn.Module):
         # Concatenate and predict
         pred_input = torch.cat([lt, h_enc, gm_emb], dim=-1)  # [B, L, 85]
         pred_input_flat = pred_input.reshape(B * num_labels, -1)
-        raw_out = self.pred_head(pred_input_flat)  # [B*L, 6]
-        raw_out = raw_out.reshape(B, num_labels, 6)
-
-        mu = raw_out[:, :, :3]           # [B, L, 3]
-        log_sigma = raw_out[:, :, 3:]    # [B, L, 3]
+        raw_mu = self.pred_head_mu(pred_input_flat)
+        raw_sigma = self.pred_head_sigma(pred_input_flat)
+        mu = raw_mu.reshape(B, num_labels, 3)
+        log_sigma = raw_sigma.reshape(B, num_labels, 3)
         sigma = F.softplus(log_sigma) + 0.1 + 1e-4  # ensure positive, add a minimum
 
         return mu, sigma
@@ -328,6 +375,19 @@ class PlayerPredictionModel(nn.Module):
 # ---------------------------------------------------------------------------
 # Loss
 # ---------------------------------------------------------------------------
+
+
+def beta_nll_loss(mu, sigma, target, beta=0.5):
+    """
+    Beta-NLL loss.
+    mu, sigma, target: [B, L, 3]
+    """
+    var = sigma ** 2
+    nll = 0.5 * (torch.log(var) + (target - mu) ** 2 / var)
+    # Stop gradient for scaling factor
+    loss = (var.detach() ** beta) * nll
+    return loss.mean()
+
 
 def gaussian_nll_loss(mu, sigma, target):
     """

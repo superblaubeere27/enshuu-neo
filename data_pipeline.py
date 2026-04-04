@@ -51,7 +51,7 @@ NUM_LABELS_PER_SAMPLE = 4
 
 # Map constants
 MAP_SIZE = 15
-MAP_CELLS = MAP_SIZE * MAP_SIZE  # 225
+MAP_CELLS = MAP_SIZE * MAP_SIZE  # 255
 FIXED_POINT_SCALE = 256.0
 
 
@@ -274,6 +274,14 @@ def preprocess_sequence(seq: pd.DataFrame) -> dict:
     view_dy = raw_dy.copy()  # Y doesn't rotate
     view_dz = np.zeros(n)
     view_dx, view_dz = rotate_to_view(raw_dx, raw_dz, yaw)
+    
+    # --- Acceleration (diff of velocity) ---
+    acc_x = np.zeros(n)
+    acc_y = np.zeros(n)
+    acc_z = np.zeros(n)
+    acc_x[1:] = np.diff(view_dx)
+    acc_y[1:] = np.diff(view_dy)
+    acc_z[1:] = np.diff(view_dz)
 
     # --- Delta pos from last frame in context ---
     # Displacement from the last frame (frame n-1) to current frame i
@@ -328,9 +336,9 @@ def preprocess_sequence(seq: pd.DataFrame) -> dict:
     arr_dir_z[no_arrow] = 0.0
     arrow_dist[no_arrow] = 0.0
 
-    # --- Scalar features (22 dims, without item embeddings) ---
+    # --- Scalar features (25 dims, without item embeddings) ---
     # Order: delta_pos(3), delta_from_last(3), velocity(1), delta_rot(2),
-    #        abs_rot_sincos(4), booleans(5), arrow(4) = 22
+    #        abs_rot_sincos(4), booleans(5), arrow(4) = 25
     scalar_features = np.stack([
         view_dx, view_dy, view_dz,
         last_view_dx, last_dy, last_view_dz,
@@ -339,7 +347,8 @@ def preprocess_sequence(seq: pd.DataFrame) -> dict:
         sin_yaw, cos_yaw, sin_pitch, cos_pitch,
         is_sneaking, is_using_item, is_on_ground, was_hit, is_swinging,
         arr_dir_x, arr_dir_y, arr_dir_z, arrow_dist,
-    ], axis=-1).astype(np.float32)  # [n, 22]
+        acc_x, acc_y, acc_z,
+    ], axis=-1).astype(np.float32)  # [n, 25]
 
     # --- Maps ---
     floor_maps = np.array(seq["floorMap"].tolist(), dtype=np.float32) / FIXED_POINT_SCALE
@@ -363,7 +372,7 @@ def preprocess_sequence(seq: pd.DataFrame) -> dict:
 
     # --- Positions (absolute, for label computation) ---
     return {
-        "scalar_features": scalar_features,  # [n, 22]
+        "scalar_features": scalar_features,  # [n, 25]
         "floor_maps": floor_maps,             # [n, 15, 15]
         "ceil_maps": ceil_maps,               # [n, 15, 15]
         "poi_maps": poi_maps,                 # [n, 15, 15]
@@ -623,7 +632,7 @@ def generate_samples(sequences: list, rng: np.random.Generator) -> list:
                 scalar_features[i, 5] = rz_l[0]
 
             sample = {
-                "scalar_features": scalar_features,                                # [ctx_len, 22]
+                "scalar_features": scalar_features,                                # [ctx_len, 25]
                 "floor_maps": seq_data["floor_maps"][start:start + ctx_len],       # [ctx_len, 15, 15]
                 "ceil_maps": seq_data["ceil_maps"][start:start + ctx_len],         # [ctx_len, 15, 15]
                 "poi_maps": seq_data["poi_maps"][start:start + ctx_len],           # [ctx_len, 15, 15]
@@ -690,7 +699,7 @@ def save_samples_npz(samples: list, gamemode: int, output_path: str,
       ...
 
     Each shard NPZ contains (N = number of samples in shard, T = max context):
-      scalar_features  [N, T, 22]  float32     (zero-padded)
+      scalar_features  [N, T, 25]  float32     (zero-padded)
       floor_maps       [N, T, 15, 15]  float32  (zero-padded)
       ceil_maps        [N, T, 15, 15]  float32  (zero-padded)
       poi_maps         [N, T, 15, 15]  int16     (zero-padded)
@@ -719,7 +728,7 @@ def save_samples_npz(samples: list, gamemode: int, output_path: str,
         max_ctx = max(s["ctx_len"] for s in shard_samples)
 
         # Pre-allocate padded arrays
-        scalar_features = np.zeros((N, max_ctx, 22), dtype=np.float32)
+        scalar_features = np.zeros((N, max_ctx, 25), dtype=np.float32)
         floor_maps = np.zeros((N, max_ctx, MAP_SIZE, MAP_SIZE), dtype=np.float32)
         ceil_maps = np.zeros((N, max_ctx, MAP_SIZE, MAP_SIZE), dtype=np.float32)
         poi_maps = np.zeros((N, max_ctx, MAP_SIZE, MAP_SIZE), dtype=np.int16)
