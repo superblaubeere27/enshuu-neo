@@ -426,6 +426,24 @@ def mdn_nll_loss(pi_logits, mu, sigma, target):
     return (-log_prob).mean()
 
 
+def mdn_beta_nll_loss(pi_logits, mu, sigma, target, beta=0.5):
+    """
+    Beta-weighted MDN loss (beta-NLL style).
+
+    This applies variance-based beta scaling to each component's per-axis NLL,
+    then aggregates components with mixture log-sum-exp.
+    """
+    target_expanded = target.unsqueeze(2)  # [B, L, 1, 3]
+    var = sigma ** 2
+
+    nll_axes = 0.5 * (torch.log(var) + (target_expanded - mu) ** 2 / var)  # [B, L, K, 3]
+    comp_beta_nll = ((var.detach() ** beta) * nll_axes).sum(dim=-1)  # [B, L, K]
+
+    log_mix = F.log_softmax(pi_logits, dim=-1)
+    log_prob = torch.logsumexp(log_mix - comp_beta_nll, dim=-1)  # [B, L]
+    return (-log_prob).mean()
+
+
 def mdn_mixture_mean(pi_logits, mu):
     """Return E[x] under mixture; shape [B, L, 3]."""
     weights = F.softmax(pi_logits, dim=-1).unsqueeze(-1)  # [B, L, K, 1]
@@ -442,6 +460,20 @@ def mdn_total_uncertainty(pi_logits, mu, sigma):
     second_moment = (weights * (sigma ** 2 + mu ** 2)).sum(dim=2)
     var = torch.clamp(second_moment - mean.squeeze(2) ** 2, min=1e-8)
     return torch.sqrt(var)
+
+
+def mdn_best_mode_prediction(pi_logits, mu):
+    """Pick mean of max-pi component; returns [B, L, 3]."""
+    best_idx = pi_logits.argmax(dim=-1)  # [B, L]
+    gather_idx = best_idx.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, 1, mu.size(-1))
+    best_mu = mu.gather(dim=2, index=gather_idx).squeeze(2)
+    return best_mu
+
+
+def mdn_pi_entropy(pi_logits):
+    """Shannon entropy of mixture weights per prediction; returns [B, L]."""
+    pi = F.softmax(pi_logits, dim=-1)
+    return -(pi * torch.log(pi + 1e-8)).sum(dim=-1)
 
 
 # ---------------------------------------------------------------------------

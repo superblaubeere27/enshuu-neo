@@ -4,7 +4,7 @@ Training & Validation — Enshuu-Neo
 Features:
   - Custom Dataset/DataLoader for variable-length sequences (padded batching)
   - Loads NPZ files produced by data_pipeline.py
-  - Mixture Density Network (MDN) NLL loss (default)
+  - Mixture Density Network (MDN) beta-NLL loss (default)
   - Regular validation during training (every N steps)
   - Detailed validation metrics:
       * Alpha error (predicting uncertain when correct) and Beta error (predicting
@@ -39,8 +39,11 @@ from model import (
     beta_nll_loss,
     gaussian_nll_loss,
     mdn_nll_loss,
+    mdn_beta_nll_loss,
     mdn_mixture_mean,
     mdn_total_uncertainty,
+    mdn_best_mode_prediction,
+    mdn_pi_entropy,
     CFG,
 )
 
@@ -259,6 +262,8 @@ def forward_batch(model: PlayerPredictionModel, batch: dict, device: torch.devic
 # ============================================================================
 
 def _compute_loss(loss_fn: str, pi_logits, mu, sigma, targets):
+    if loss_fn == "mdn_beta_nll":
+        return mdn_beta_nll_loss(pi_logits, mu, sigma, targets)
     if loss_fn == "mdn_nll":
         return mdn_nll_loss(pi_logits, mu, sigma, targets)
 
@@ -273,7 +278,7 @@ def _compute_loss(loss_fn: str, pi_logits, mu, sigma, targets):
 
 
 @torch.no_grad()
-def validate(model, dataloader, device, verbose: bool = True, loss_fn: str = "mdn_nll"):
+def validate(model, dataloader, device, verbose: bool = True, loss_fn: str = "mdn_beta_nll"):
     """
     Run validation and compute detailed metrics.
 
@@ -290,6 +295,7 @@ def validate(model, dataloader, device, verbose: bool = True, loss_fn: str = "md
     all_sigma = []
     all_targets = []
     all_horizons = []
+    all_pi_entropy = []
     total_loss = 0.0
     n_batches = 0
 
@@ -301,13 +307,15 @@ def validate(model, dataloader, device, verbose: bool = True, loss_fn: str = "md
         total_loss += loss.item()
         n_batches += 1
 
-        point_mu = mdn_mixture_mean(pi_logits, mu_mdn)
+        point_mu = mdn_best_mode_prediction(pi_logits, mu_mdn)
         point_sigma = mdn_total_uncertainty(pi_logits, mu_mdn, sigma_mdn)
+        entropy = mdn_pi_entropy(pi_logits)
 
         all_mu.append(point_mu.cpu())
         all_sigma.append(point_sigma.cpu())
         all_targets.append(targets.cpu())
         all_horizons.append(batch["y_horizons"])
+        all_pi_entropy.append(entropy.cpu())
 
     if n_batches == 0:
         return {"loss": float("inf")}
@@ -316,11 +324,13 @@ def validate(model, dataloader, device, verbose: bool = True, loss_fn: str = "md
     all_sigma = torch.cat(all_sigma, dim=0)
     all_targets = torch.cat(all_targets, dim=0)
     all_horizons = torch.cat(all_horizons, dim=0)
+    all_pi_entropy = torch.cat(all_pi_entropy, dim=0)
 
     mu_flat = all_mu.reshape(-1, 3)
     sigma_flat = all_sigma.reshape(-1, 3)
     target_flat = all_targets.reshape(-1, 3)
     horizon_flat = all_horizons.reshape(-1)
+    pi_entropy_flat = all_pi_entropy.reshape(-1)
 
     error = (mu_flat - target_flat).abs()
     error_3d = error.norm(dim=-1)
@@ -363,6 +373,7 @@ def validate(model, dataloader, device, verbose: bool = True, loss_fn: str = "md
 
         g_error_3d = error_3d[mask]
         g_sigma_mean = sigma_mean[mask]
+        g_entropy = pi_entropy_flat[mask]
 
         g_acc_03 = (g_error_3d <= 0.3).float().mean().item()
         g_acc_1 = (g_error_3d <= 1.0).float().mean().item()
@@ -389,6 +400,7 @@ def validate(model, dataloader, device, verbose: bool = True, loss_fn: str = "md
             "acc_5": g_acc_5,
             "mean_error": g_mean_err,
             "mean_sigma": g_mean_sigma,
+            "mean_pi_entropy": g_entropy.mean().item(),
             "alpha_error": g_alpha,
             "beta_error": g_beta,
             "n_samples": int(mask.sum().item()),
@@ -403,6 +415,7 @@ def validate(model, dataloader, device, verbose: bool = True, loss_fn: str = "md
         "beta_error": beta_error,
         "mean_error_3d": error_3d.mean().item(),
         "mean_sigma": sigma_mean.mean().item(),
+        "mean_pi_entropy": pi_entropy_flat.mean().item(),
         "per_horizon": per_horizon,
     }
 
@@ -419,6 +432,7 @@ def print_metrics(metrics: dict):
     print(f"  Validation Loss:     {metrics['loss']:.4f}")
     print(f"  Mean 3D Error:       {metrics['mean_error_3d']:.4f} blocks")
     print(f"  Mean Sigma:          {metrics['mean_sigma']:.4f}")
+    print(f"  Mean Pi Entropy:     {metrics['mean_pi_entropy']:.4f}")
     print(f"  Accuracy (±0.3):     {metrics['acc_03']*100:.1f}%")
     print(f"  Accuracy (±1.0):     {metrics['acc_1']*100:.1f}%")
     print(f"  Accuracy (±5.0):     {metrics['acc_5']*100:.1f}%")
@@ -433,6 +447,7 @@ def print_metrics(metrics: dict):
             print(f"\n  {group_name} (n={gm['n_samples']})")
             print(f"    Mean Error:      {gm['mean_error']:.4f} blocks")
             print(f"    Mean Sigma:      {gm['mean_sigma']:.4f}")
+            print(f"    Pi Entropy:      {gm['mean_pi_entropy']:.4f}")
             print(f"    Acc ±0.3:        {gm['acc_03']*100:.1f}%")
             print(f"    Acc ±1.0:        {gm['acc_1']*100:.1f}%")
             print(f"    Acc ±5.0:        {gm['acc_5']*100:.1f}%")
@@ -483,7 +498,7 @@ def train(
     train_loader: DataLoader,
     val_loader: DataLoader,
     device: torch.device,
-    loss_fn: str = "mdn_nll",
+    loss_fn: str = "mdn_beta_nll",
     train_target: str = "both",
     epochs: int = 30,
     lr: float = 3e-4,
@@ -642,7 +657,7 @@ def main():
                         help="Output directory for checkpoints")
     parser.add_argument("--model-size", type=str, choices=["small", "medium", "large"], default="medium")
     parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--loss", type=str, choices=["mdn_nll", "gnll", "beta_nll"], default="mdn_nll")
+    parser.add_argument("--loss", type=str, choices=["mdn_beta_nll", "mdn_nll", "gnll", "beta_nll"], default="mdn_beta_nll")
     parser.add_argument("--train-target", type=str, choices=["mu", "sigma", "both"], default="both")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=3e-4)

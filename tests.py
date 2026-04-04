@@ -71,7 +71,7 @@ class TestModel:
     """Tests for model.py"""
 
     def test_import(self):
-        from model import PlayerPredictionModel, ModelConfig, beta_nll_loss, mdn_nll_loss
+        from model import PlayerPredictionModel, ModelConfig, beta_nll_loss, mdn_nll_loss, mdn_beta_nll_loss
         assert PlayerPredictionModel is not None
 
     def test_param_count(self):
@@ -124,7 +124,7 @@ class TestModel:
         assert (sigma > 0).all(), "Sigma must be strictly positive"
 
     def test_loss_finite(self):
-        from model import PlayerPredictionModel, ModelConfig, mdn_nll_loss
+        from model import PlayerPredictionModel, ModelConfig, mdn_beta_nll_loss
         cfg = ModelConfig()
         model = PlayerPredictionModel(cfg)
 
@@ -140,11 +140,11 @@ class TestModel:
             game_mode=torch.randint(0, 8, (B,)),
         )
         target = torch.randn(B, L, 3)
-        loss = mdn_nll_loss(pi, mu, sigma, target)
+        loss = mdn_beta_nll_loss(pi, mu, sigma, target)
         assert torch.isfinite(loss), f"Loss is not finite: {loss}"
 
     def test_loss_backward(self):
-        from model import PlayerPredictionModel, ModelConfig, mdn_nll_loss
+        from model import PlayerPredictionModel, ModelConfig, mdn_beta_nll_loss
         cfg = ModelConfig()
         model = PlayerPredictionModel(cfg)
 
@@ -160,7 +160,7 @@ class TestModel:
             game_mode=torch.randint(0, 8, (B,)),
         )
         target = torch.randn(B, L, 3)
-        loss = mdn_nll_loss(pi, mu, sigma, target)
+        loss = mdn_beta_nll_loss(pi, mu, sigma, target)
         loss.backward()
 
         # Check gradients exist on at least some parameters
@@ -504,7 +504,7 @@ class TestTraining:
             model = PlayerPredictionModel(cfg)
             device = torch.device("cpu")
 
-            metrics = validate(model, loader, device, verbose=False, loss_fn="mdn_nll")
+            metrics = validate(model, loader, device, verbose=False, loss_fn="mdn_beta_nll")
             assert "loss" in metrics
             assert "acc_03" in metrics
             assert "acc_1" in metrics
@@ -542,7 +542,7 @@ class TestTraining:
         """Run a single training step to ensure the full pipeline works."""
         from torch.utils.data import DataLoader
         from train import PlayerDataset, collate_fn, forward_batch
-        from model import PlayerPredictionModel, ModelConfig, mdn_nll_loss
+        from model import PlayerPredictionModel, ModelConfig, mdn_beta_nll_loss
 
         with tempfile.TemporaryDirectory() as tmpdir:
             split_dir = self._make_npz_dir(tmpdir, n_samples=8)
@@ -556,7 +556,7 @@ class TestTraining:
             batch = next(iter(loader))
             pi, mu, sigma = forward_batch(model, batch, torch.device("cpu"))
             targets = batch["labels"]
-            loss = mdn_nll_loss(pi, mu, sigma, targets)
+            loss = mdn_beta_nll_loss(pi, mu, sigma, targets)
 
             initial_loss = loss.item()
             optimizer.zero_grad()
@@ -565,5 +565,5 @@ class TestTraining:
 
             # Run again — loss should be different (model updated)
             pi2, mu2, sigma2 = forward_batch(model, batch, torch.device("cpu"))
-            loss2 = mdn_nll_loss(pi2, mu2, sigma2, targets)
+            loss2 = mdn_beta_nll_loss(pi2, mu2, sigma2, targets)
             assert loss2.item() != initial_loss, "Loss should change after optimizer step"
