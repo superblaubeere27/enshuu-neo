@@ -705,7 +705,7 @@ def main():
     # Resume
     if args.resume:
         print(f"Resuming from {args.resume}")
-        ckpt = torch.load(args.resume, map_location=device)
+        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
         model.load_state_dict(ckpt["model_state_dict"])
         print(f"  Loaded from epoch {ckpt.get('epoch', '?')}, "
               f"step {ckpt.get('global_step', '?')}")
