@@ -1,0 +1,65 @@
+# syntax=docker/dockerfile:1.7
+FROM nvidia/cuda:12.6.3-base-ubuntu24.04
+
+ARG MTR_CHECKPOINT_SRC=models/best_model.pt
+ARG DECISION_CHECKPOINT_SRC=docker/.keep
+ARG TORCH_VERSION=2.11.0
+
+LABEL org.opencontainers.image.title="enshuu-neo-inference" \
+      org.opencontainers.image.description="Enshuu-Neo CUDA Real-Time Inference Service with baked-in best model" \
+      org.enshuu.mtr_checkpoint="${MTR_CHECKPOINT_SRC}" \
+      org.enshuu.decision_checkpoint="${DECISION_CHECKPOINT_SRC}"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    MTR_CHECKPOINT=/app/models/best_mtr.pt \
+    DECISION_CHECKPOINT=/app/models/best_decision.pt \
+    TRANSPORT=tcp \
+    HOST=0.0.0.0 \
+    PORT=19420 \
+    DEVICE=cuda \
+    MAX_BATCH=16 \
+    STATS_EVERY=200
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 \
+        python3-pip \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# PyTorch cu126 wheels bundle CUDA 12.6 runtime/cuBLAS/cuDNN and support sm_50..sm_90
+# (including Pascal GTX 1080 sm_61 as well as Turing/Ampere/Ada/Hopper).
+RUN pip3 install --no-cache-dir --break-system-packages \
+        --index-url https://download.pytorch.org/whl/cu126 \
+        --extra-index-url https://pypi.org/simple \
+        "torch==${TORCH_VERSION}+cu126" \
+        "numpy>=2.0" \
+        "pyarrow>=15.0" \
+        "tqdm>=4.66"
+
+WORKDIR /app
+
+COPY inference_service.py \
+     data_pipeline.py \
+     decision_env.py \
+     decision_model.py \
+     eval_mtr.py \
+     model.py \
+     train.py \
+     /app/
+
+COPY ${MTR_CHECKPOINT_SRC} /app/models/best_mtr.pt
+COPY ${DECISION_CHECKPOINT_SRC} /app/models/best_decision.pt
+
+COPY docker/entrypoint.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh
+
+EXPOSE 19420
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD python3 -c "import os; from inference_service import EnshuuPythonClient; c = EnshuuPythonClient(host='127.0.0.1', port=int(os.environ.get('PORT', '19420')), timeout=3.0); r = c.ping(); c.close(); assert r['protocol_version'] == 1"
+
+ENTRYPOINT ["/app/entrypoint.sh"]

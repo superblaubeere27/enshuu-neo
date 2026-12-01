@@ -1,0 +1,26 @@
+# Ignore everything by default so giant datasets, replays, .venv, and epoch checkpoints
+# are never sent to the Docker daemon.
+*
+
+# Inference service and transitive Python modules
+!inference_service.py
+!data_pipeline.py
+!decision_env.py
+!decision_model.py
+!eval_mtr.py
+!model.py
+!train.py
+
+# Docker helper scripts & placeholder
+!docker/
+!docker/**
+
+# Allow manually placed model files (repo root or models/) and best checkpoints
+!*.pt
+!models/
+models/*
+!models/*.pt
+!checkpoints*/
+checkpoints*/*
+!checkpoints*/best_model.pt
+!checkpoints_decision*/best_decision.pt

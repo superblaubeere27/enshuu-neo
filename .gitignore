@@ -1,4 +1,27 @@
-.venv
-checkpoints
-output
-__pycache__
+# Environments & caches
+.venv/
+.direnv/
+__pycache__/
+.pytest_cache/
+*.swp
+
+# Compiled Java artifacts
+replay_extractor/build/
+*.class
+
+# Trained checkpoints & manual model files
+*.pt
+models/
+checkpoints/
+checkpoints_*/
+
+# Processed datasets, caches & raw extracted replays
+output/
+output2/
+processed_mtr_*/
+decision_cache_*/
+replay_parquet_*/
+
+# Logs & generated HTML viewers
+logs/
+*.html

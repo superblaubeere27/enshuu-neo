@@ -1,88 +1,118 @@
 """
-Training & Validation — Enshuu-Neo
+Training & Evaluation Loop — Enshuu-Neo MTR Player Predictor
 
-Features:
-  - Custom Dataset/DataLoader for variable-length sequences (padded batching)
-  - Loads NPZ files produced by data_pipeline.py
-  - Mixture Density Network (MDN) beta-NLL loss (default)
-  - Regular validation during training (every N steps)
-  - Detailed validation metrics:
-      * Alpha error (predicting uncertain when correct) and Beta error (predicting
-        confident when wrong) at different sigma thresholds
-      * Accuracy at +-0.3, +-1.0, +-5.0 block thresholds
-      * All metrics stratified by Y horizon intervals
-  - Checkpointing with best-model tracking
-  - Learning rate scheduling with warmup
+Implements new_spec.md §6 & §8:
+  - MTRDataset with on-the-fly X-axis mirror augmentation (p = 0.5)
+  - Automatic k-Means anchor loading (or fitting if missing)
+  - Deep Supervision across all 3 MTR decoder layers (weights 0.25, 0.5, 1.0)
+  - Soft-to-Hard WTA (Min-of-K) trajectory loss + Mode Cross-Entropy + Focal Behavior Loss
+  - Full validation metrics:
+      * minADE6@1s, minFDE6@1s, minADE6@5s, minFDE6@5s
+      * top1_ADE@1s, top1_FDE@1s, top1_ADE@5s, top1_FDE@5s
+      * Mode calibration: multi-class Brier score, top-1 winner accuracy, pi entropy
+      * Behavior macro & per-class F1
 
 Usage:
-  python train.py --train-data ./processed/train \
-                  --test-data ./processed/test \
-                  --output ./checkpoints
+  python train.py --train-data ./processed_mtr/train \
+                  --test-data ./processed_mtr/test \
+                  --anchors ./processed_mtr/anchors.npy \
+                  --output ./checkpoints_mtr
 """
 
+from __future__ import annotations
+
 import argparse
+import dataclasses
 import math
 import os
-import sys
 import time
 from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
-from model import (
-    PlayerPredictionModel,
-    ModelConfig,
-    beta_nll_loss,
-    gaussian_nll_loss,
-    mdn_nll_loss,
-    mdn_beta_nll_loss,
-    mdn_mixture_mean,
-    mdn_total_uncertainty,
-    mdn_best_mode_prediction,
-    mdn_pi_entropy,
-    CFG,
+from data_pipeline import (
+    BEHAVIOR_NAMES,
+    BEHAVIOR_NAMES_V2,
+    ENTITY_NUM_TYPES_V2,
+    HISTORY_DT_SEC,
+    ITEM_NUM_CLASSES_V2,
+    POI_NUM_CLASSES_V2,
+    VOXEL_NUM_CLASSES_V2,
+    compute_anchor_sample_weights,
+    compute_kmeans_anchors,
+    detect_bridging_mask_v2,
 )
+from model import MTRConfig, MTRPlayerPredictor, get_mtr_config, mtr_loss
+
+
+# Waypoint index for t = +1.0 s (index 9 in FUTURE_OFFSETS_TICKS: 2,4,...,20)
+IDX_1S = 9
 
 
 # ============================================================================
-# Dataset
+# Dataset with X-Axis Mirror Augmentation
 # ============================================================================
 
-MAP_SIZE = 15
-NUM_SCALARS = 25  # base scalar features (hand embeddings are added in-model)
-NUM_LABELS = 4
-
-
-class PlayerDataset(Dataset):
+def apply_x_flip_numpy(sample: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
     """
-    Loads pre-processed samples from sharded NPZ files.
-    Each shard contains pre-padded arrays for many samples.
-
-    Expected directory layout (produced by data_pipeline.py):
-      dir/shard_0.npz, dir/shard_1.npz, ...
-
-    Each shard NPZ contains:
-      scalar_features  [N, T, 25]       float32
-      floor_maps       [N, T, 15, 15]   float32
-      ceil_maps        [N, T, 15, 15]   float32
-      poi_maps         [N, T, 15, 15]   int16
-      main_hand        [N, T]           int8
-      off_hand         [N, T]           int8
-      y_horizons       [N, 4]           int8
-      labels           [N, 4, 3]        float32
-      ctx_lens         [N]              int32
-      gamemode         scalar           int8
+    Exact left <-> right mirror augmentation across the X axis:
+      - Negate x, vx, sin(rel_yaw) in target_cont; mirror sub_x -> (1 - sub_x) % 1
+      - Negate x, vx, sin(rel_yaw) in entity_feats and x in entity_pos_t0
+      - Flip X-axis (axis -1) of floor_map, ceil_map, poi_map, bev_flags, voxel_grid
+      - Negate x in future_traj
+      - Behavior labels (jump, strafe_flip, block_place, attack_swing, use_item, retreat) are symmetric.
     """
+    tc = sample["target_cont"].copy()
+    valid_t = ~sample["target_mask"]
+    tc[valid_t, 0] = -tc[valid_t, 0]   # rel_x
+    tc[valid_t, 3] = -tc[valid_t, 3]   # vx
+    tc[valid_t, 6] = -tc[valid_t, 6]   # sin(rel_yaw)
+    sub_x_idx = tc.shape[-1] - 3
+    tc[valid_t, sub_x_idx] = np.mod(1.0 - tc[valid_t, sub_x_idx], 1.0)  # sub_x
 
-    def __init__(self, npz_dir: str):
-        print(f"Loading dataset from {npz_dir}/ ...")
+    ef = sample["entity_feats"].copy()
+    ef[..., 0] = -ef[..., 0]   # rel_x
+    ef[..., 3] = -ef[..., 3]   # vx
+    ef[..., 6] = -ef[..., 6]   # sin(rel_yaw)
+
+    ep = sample["entity_pos_t0"].copy()
+    ep[..., 0] = -ep[..., 0]
+
+    ft = sample["future_traj"].copy()
+    ft[..., 0] = -ft[..., 0]
+
+    out = {
+        **sample,
+        "target_cont": tc,
+        "entity_feats": ef,
+        "entity_pos_t0": ep,
+        "floor_map": np.ascontiguousarray(sample["floor_map"][..., ::-1]),
+        "ceil_map": np.ascontiguousarray(sample["ceil_map"][..., ::-1]),
+        "poi_map": np.ascontiguousarray(sample["poi_map"][..., ::-1]),
+        "future_traj": ft,
+    }
+    if "bev_flags" in sample and sample["bev_flags"] is not None:
+        out["bev_flags"] = np.ascontiguousarray(sample["bev_flags"][..., ::-1])
+    if "voxel_grid" in sample and sample["voxel_grid"] is not None:
+        out["voxel_grid"] = np.ascontiguousarray(sample["voxel_grid"][..., ::-1])
+    if "ego_ray_dir" in sample and sample["ego_ray_dir"] is not None:
+        er = sample["ego_ray_dir"].copy()
+        er[0] = -er[0]
+        out["ego_ray_dir"] = er
+    return out
+
+
+class MTRDataset(Dataset):
+    """Loads sharded MTR NPZ files produced by data_pipeline.py (supports v1 & v2)."""
+
+    def __init__(self, npz_dir: str, augment_x_flip: bool = False):
         self.npz_dir = npz_dir
+        self.augment_x_flip = augment_x_flip
 
-        # Discover shards
         shard_paths = sorted(
             Path(npz_dir).glob("shard_*.npz"),
             key=lambda p: int(p.stem.split("_")[1]),
@@ -90,639 +120,639 @@ class PlayerDataset(Dataset):
         if not shard_paths:
             raise FileNotFoundError(f"No shard_*.npz files found in {npz_dir}")
 
-        # Load all shards into memory (pre-padded, so this is fast)
-        self.scalar_features = []
-        self.floor_maps = []
-        self.ceil_maps = []
-        self.poi_maps = []
-        self.main_hand = []
-        self.off_hand = []
-        self.y_horizons = []
-        self.labels = []
-        self.ctx_lens = []
-        self.gamemode = None
+        self.shards: List[Dict[str, object]] = []
+        self.index_map: List[Tuple[int, int]] = []
 
-        for sp in shard_paths:
-            data = np.load(sp)
-            self.scalar_features.append(data["scalar_features"])
-            self.floor_maps.append(data["floor_maps"])
-            self.ceil_maps.append(data["ceil_maps"])
-            self.poi_maps.append(data["poi_maps"])
-            self.main_hand.append(data["main_hand"])
-            self.off_hand.append(data["off_hand"])
-            self.y_horizons.append(data["y_horizons"])
-            self.labels.append(data["labels"])
-            self.ctx_lens.append(data["ctx_lens"])
-            self.gamemode = int(data["gamemode"])
+        for s_idx, sp in enumerate(shard_paths):
+            raw = np.load(sp)
+            n = len(raw["future_traj"])
+            gm_raw = raw["gamemode"]
+            if gm_raw.ndim == 0:
+                gm_arr = np.full(n, int(gm_raw), dtype=np.int8)
+            else:
+                gm_arr = gm_raw.astype(np.int8)
 
-        # Build a global index: (shard_idx, local_idx)
-        self.index_map = []
-        for shard_idx, cl in enumerate(self.ctx_lens):
-            for local_idx in range(len(cl)):
-                self.index_map.append((shard_idx, local_idx))
+            schema_ver = (
+                int(raw["schema_version"])
+                if "schema_version" in raw
+                else (2 if raw["target_cont"].shape[-1] >= 23 else 1)
+            )
+            shard = {
+                "target_cont": raw["target_cont"],
+                "target_main_hand": raw["target_main_hand"],
+                "target_off_hand": raw["target_off_hand"],
+                "target_mask": raw["target_mask"],
+                "entity_feats": raw["entity_feats"],
+                "entity_types": raw["entity_types"],
+                "entity_pos_t0": raw["entity_pos_t0"],
+                "entity_mask": raw["entity_mask"],
+                "entity_main_hand": raw["entity_main_hand"] if "entity_main_hand" in raw else None,
+                "floor_map": raw["floor_map"],
+                "ceil_map": raw["ceil_map"],
+                "poi_map": raw["poi_map"],
+                "bev_flags": raw["bev_flags"] if "bev_flags" in raw else None,
+                "future_traj": raw["future_traj"],
+                "behavior_labels": raw["behavior_labels"],
+                "history_dt_sec": raw["history_dt_sec"] if "history_dt_sec" in raw else HISTORY_DT_SEC,
+                "gamemode": gm_arr,
+                "schema_version": schema_ver,
+                "voxel_grid": raw["voxel_grid"] if "voxel_grid" in raw else None,
+                "ego_ray_dir": raw["ego_ray_dir"] if "ego_ray_dir" in raw else None,
+                "is_bridging": (
+                    detect_bridging_mask_v2(
+                        raw["target_cont"], raw["target_main_hand"], raw["floor_map"], raw["future_traj"]
+                    )
+                    if schema_ver >= 2
+                    else np.zeros(n, dtype=bool)
+                ),
+            }
+            self.shards.append(shard)
+            for local_i in range(n):
+                self.index_map.append((s_idx, local_i))
 
-        print(f"  {len(self.index_map)} samples across {len(shard_paths)} shard(s)")
+        print(f"Loaded MTRDataset from {npz_dir}: {len(self.index_map):,} samples ({len(shard_paths)} shard(s))")
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.index_map)
 
-    def __getitem__(self, idx):
-        shard_idx, local_idx = self.index_map[idx]
-        ctx_len = int(self.ctx_lens[shard_idx][local_idx])
+    def get_all_future_trajs(self) -> np.ndarray:
+        return np.concatenate([s["future_traj"] for s in self.shards], axis=0)
 
-        # Slice out only the real frames (remove padding) for this sample
-        return {
-            "scalar_features": torch.from_numpy(
-                self.scalar_features[shard_idx][local_idx, :ctx_len].astype(np.float32)),
-            "floor_maps": torch.from_numpy(
-                self.floor_maps[shard_idx][local_idx, :ctx_len].astype(np.float32)),
-            "ceil_maps": torch.from_numpy(
-                self.ceil_maps[shard_idx][local_idx, :ctx_len].astype(np.float32)),
-            "poi_maps": torch.from_numpy(
-                self.poi_maps[shard_idx][local_idx, :ctx_len].astype(np.int64)),
-            "main_hand": torch.from_numpy(
-                self.main_hand[shard_idx][local_idx, :ctx_len].astype(np.int64)),
-            "off_hand": torch.from_numpy(
-                self.off_hand[shard_idx][local_idx, :ctx_len].astype(np.int64)),
-            "y_horizons": torch.from_numpy(
-                self.y_horizons[shard_idx][local_idx].astype(np.int64)),
-            "labels": torch.from_numpy(
-                self.labels[shard_idx][local_idx].astype(np.float32)),
-            "gamemode": torch.tensor(self.gamemode, dtype=torch.long),
-            "ctx_len": ctx_len,
+    def get_gamemode_sample_weights(self) -> torch.Tensor:
+        """Inverse-sqrt gamemode weights so rare modes (SkyWars, MurderMystery) aren't drowned out."""
+        gms = np.array(
+            [int(self.shards[s_idx]["gamemode"][local_i]) for s_idx, local_i in self.index_map],
+            dtype=np.int64,
+        )
+        uniq, counts = np.unique(gms, return_counts=True)
+        w_map = {int(u): 1.0 / math.sqrt(float(c)) for u, c in zip(uniq, counts)}
+        weights = np.array([w_map[int(g)] for g in gms], dtype=np.float64)
+        return torch.from_numpy(weights)
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        s_idx, local_i = self.index_map[idx]
+        s = self.shards[s_idx]
+        sample = {
+            "target_cont": s["target_cont"][local_i],
+            "target_main_hand": s["target_main_hand"][local_i],
+            "target_off_hand": s["target_off_hand"][local_i],
+            "target_mask": s["target_mask"][local_i],
+            "entity_feats": s["entity_feats"][local_i],
+            "entity_types": s["entity_types"][local_i],
+            "entity_pos_t0": s["entity_pos_t0"][local_i],
+            "entity_mask": s["entity_mask"][local_i],
+            "floor_map": s["floor_map"][local_i],
+            "ceil_map": s["ceil_map"][local_i],
+            "poi_map": s["poi_map"][local_i],
+            "future_traj": s["future_traj"][local_i],
+            "behavior_labels": s["behavior_labels"][local_i],
         }
+        if s["bev_flags"] is not None:
+            sample["bev_flags"] = s["bev_flags"][local_i]
+        if s["entity_main_hand"] is not None:
+            sample["entity_main_hand"] = s["entity_main_hand"][local_i]
+        if s["voxel_grid"] is not None:
+            sample["voxel_grid"] = s["voxel_grid"][local_i]
+        if s["ego_ray_dir"] is not None:
+            sample["ego_ray_dir"] = s["ego_ray_dir"][local_i]
 
+        if self.augment_x_flip and np.random.random() < 0.5:
+            sample = apply_x_flip_numpy(sample)
 
-def collate_fn(batch):
-    """Pad variable-length sequences to max length in batch."""
-    max_len = max(item["ctx_len"] for item in batch)
-    B = len(batch)
-
-    padded = {
-        "scalar_features": torch.zeros(B, max_len, NUM_SCALARS),
-        "floor_maps": torch.zeros(B, max_len, MAP_SIZE, MAP_SIZE),
-        "ceil_maps": torch.zeros(B, max_len, MAP_SIZE, MAP_SIZE),
-        "poi_maps": torch.zeros(B, max_len, MAP_SIZE, MAP_SIZE, dtype=torch.long),
-        "main_hand": torch.zeros(B, max_len, dtype=torch.long),
-        "off_hand": torch.zeros(B, max_len, dtype=torch.long),
-        "y_horizons": torch.stack([item["y_horizons"] for item in batch]),
-        "labels": torch.stack([item["labels"] for item in batch]),
-        "gamemode": torch.stack([item["gamemode"] for item in batch]),
-        "ctx_len": torch.tensor([item["ctx_len"] for item in batch]),
-    }
-
-    for i, item in enumerate(batch):
-        L = item["ctx_len"]
-        padded["scalar_features"][i, :L] = item["scalar_features"]
-        padded["floor_maps"][i, :L] = item["floor_maps"]
-        padded["ceil_maps"][i, :L] = item["ceil_maps"]
-        padded["poi_maps"][i, :L] = item["poi_maps"]
-        padded["main_hand"][i, :L] = item["main_hand"]
-        padded["off_hand"][i, :L] = item["off_hand"]
-
-    return padded
+        item = {
+            "target_cont": torch.from_numpy(np.ascontiguousarray(sample["target_cont"])).float(),
+            "target_main_hand": torch.from_numpy(np.ascontiguousarray(sample["target_main_hand"])).long(),
+            "target_off_hand": torch.from_numpy(np.ascontiguousarray(sample["target_off_hand"])).long(),
+            "target_mask": torch.from_numpy(np.ascontiguousarray(sample["target_mask"])).bool(),
+            "history_dt_sec": torch.from_numpy(np.ascontiguousarray(s["history_dt_sec"])).float(),
+            "entity_feats": torch.from_numpy(np.ascontiguousarray(sample["entity_feats"])).float(),
+            "entity_types": torch.from_numpy(np.ascontiguousarray(sample["entity_types"])).long(),
+            "entity_pos_t0": torch.from_numpy(np.ascontiguousarray(sample["entity_pos_t0"])).float(),
+            "entity_mask": torch.from_numpy(np.ascontiguousarray(sample["entity_mask"])).bool(),
+            "floor_map": torch.from_numpy(np.ascontiguousarray(sample["floor_map"])).float(),
+            "ceil_map": torch.from_numpy(np.ascontiguousarray(sample["ceil_map"])).float(),
+            "poi_map": torch.from_numpy(np.ascontiguousarray(sample["poi_map"])).long(),
+            "gamemode": torch.tensor(int(s["gamemode"][local_i]), dtype=torch.long),
+            "future_traj": torch.from_numpy(np.ascontiguousarray(sample["future_traj"])).float(),
+            "behavior_labels": torch.from_numpy(np.ascontiguousarray(sample["behavior_labels"])).float(),
+            "is_bridging": torch.tensor(bool(s["is_bridging"][local_i]), dtype=torch.bool),
+        }
+        if "bev_flags" in sample:
+            item["bev_flags"] = torch.from_numpy(np.ascontiguousarray(sample["bev_flags"])).to(torch.uint8)
+        if "entity_main_hand" in sample:
+            item["entity_main_hand"] = torch.from_numpy(np.ascontiguousarray(sample["entity_main_hand"])).long()
+        if "voxel_grid" in sample:
+            item["voxel_grid"] = torch.from_numpy(np.ascontiguousarray(sample["voxel_grid"])).long()
+        if "ego_ray_dir" in sample:
+            item["ego_ray_dir"] = torch.from_numpy(np.ascontiguousarray(sample["ego_ray_dir"])).float()
+        return item
 
 
 # ============================================================================
-# Modified forward pass to handle variable-length sequences in a batch
+# Forward & Validation Metrics
 # ============================================================================
 
-def forward_batch(model: PlayerPredictionModel, batch: dict, device: torch.device):
+def sample_random_player_ray(
+    entity_pos_t0: torch.Tensor,   # [B, N, 3]
+    entity_types: torch.Tensor,    # [B, N] long (1 = other player)
+    entity_mask: torch.Tensor,     # [B, N] bool (True = padded)
+) -> torch.Tensor:
     """
-    Run the model on a padded batch and gather last real token per sample.
-    Returns MDN outputs.
+    Sample one random valid other player per batch item and return the ray direction
+    from that player to the target at (0, 0, 0): ray = -entity_pos_t0[chosen].
+    Returns zero vector for samples with no valid other player (automatically masked in mtr_loss).
     """
-    B = batch["scalar_features"].size(0)
-    max_len = batch["scalar_features"].size(1)
-    ctx_lens = batch["ctx_len"].to(device)  # [B]
-
-    # Move to device
-    scalar_features = batch["scalar_features"].to(device)
-    floor_maps = batch["floor_maps"].to(device)
-    ceil_maps = batch["ceil_maps"].to(device)
-    poi_maps = batch["poi_maps"].to(device)
-    main_hand = batch["main_hand"].to(device)
-    off_hand = batch["off_hand"].to(device)
-    y_horizons = batch["y_horizons"].to(device)
-    game_mode = batch["gamemode"].to(device)
-
-    cfg = model.cfg
-    T = max_len
-
-    # --- Feature encoding (per token) ---
-    fm = floor_maps.reshape(B * T, MAP_SIZE, MAP_SIZE)
-    cm = ceil_maps.reshape(B * T, MAP_SIZE, MAP_SIZE)
-    pm = poi_maps.reshape(B * T, MAP_SIZE, MAP_SIZE)
-    cnn_out = model.spatial_cnn(fm, cm, pm).reshape(B, T, -1)
-
-    main_item = model.item_embed(main_hand)
-    off_item = model.item_embed(off_hand)
-    item_feat = torch.cat([main_item, off_item], dim=-1)
-    scalars = torch.cat([scalar_features, item_feat], dim=-1)
-    token_feat = model.input_proj(torch.cat([cnn_out, scalars], dim=-1))
-
-    # --- Transformer with key padding mask ---
-    head_dim = cfg.tf.d_model // cfg.tf.n_heads
-    from model import build_rope_cache
-    rope_sin, rope_cos = build_rope_cache(T, head_dim, device, token_feat.dtype)
-
-    positions = torch.arange(T, device=device).unsqueeze(0)  # [1, T]
-    key_padding_mask = positions >= ctx_lens.unsqueeze(1)  # [B, T]
-
-    x = token_feat
-    for block in model.blocks:
-        x = block(x, rope_sin, rope_cos, model.causal_mask, key_padding_mask)
-    x = model.ln_final(x)
-
-    # Gather last real token per sample
-    last_indices = (ctx_lens - 1).long()
-    last_tokens = x[torch.arange(B, device=device), last_indices]  # [B, d_model]
-
-    # --- Prediction Head ---
-    num_labels = y_horizons.shape[1]
-    h_enc = model.encode_horizon(y_horizons)
-    gm_emb = model.gamemode_embed(game_mode).unsqueeze(1).expand(-1, num_labels, -1)
-    lt = last_tokens.unsqueeze(1).expand(-1, num_labels, -1)
-
-    pred_input = torch.cat([lt, h_enc, gm_emb], dim=-1)
-    pred_hidden = model.pred_backbone(pred_input.reshape(B * num_labels, -1))
-
-    k = cfg.head.mixture_components
-    out_dim = cfg.head.output_dim
-    pi_logits = model.pred_head_pi(pred_hidden).reshape(B, num_labels, k)
-    mu = model.pred_head_mu(pred_hidden).reshape(B, num_labels, k, out_dim)
-    log_sigma = model.pred_head_sigma(pred_hidden).reshape(B, num_labels, k, out_dim)
-    sigma = F.softplus(log_sigma) + 1e-4
-
-    return pi_logits, mu, sigma
+    valid_players = (~entity_mask) & (entity_types == 1)  # [B, N]
+    # Random uniform score in (0, 1] for valid players, -1 for invalid
+    scores = torch.rand_like(entity_pos_t0[..., 0]) * valid_players.to(entity_pos_t0.dtype)
+    scores = scores.masked_fill(~valid_players, -1.0)
+    chosen_idx = scores.argmax(dim=-1)  # [B]
+    has_any = valid_players.any(dim=-1, keepdim=True).to(entity_pos_t0.dtype)  # [B, 1]
+    chosen_pos = entity_pos_t0[torch.arange(entity_pos_t0.size(0), device=entity_pos_t0.device), chosen_idx]
+    return (-chosen_pos) * has_any
 
 
-# ============================================================================
-# Validation Metrics
-# ============================================================================
-
-def _compute_loss(loss_fn: str, pi_logits, mu, sigma, targets):
-    if loss_fn == "mdn_beta_nll":
-        return mdn_beta_nll_loss(pi_logits, mu, sigma, targets)
-    if loss_fn == "mdn_nll":
-        return mdn_nll_loss(pi_logits, mu, sigma, targets)
-
-    # For legacy losses we use the mixture mean + total uncertainty
-    point_mu = mdn_mixture_mean(pi_logits, mu)
-    point_sigma = mdn_total_uncertainty(pi_logits, mu, sigma)
-    if loss_fn == "beta_nll":
-        return beta_nll_loss(point_mu, point_sigma, targets)
-    if loss_fn == "gnll":
-        return gaussian_nll_loss(point_mu, point_sigma, targets)
-    raise ValueError(f"Unknown loss function: {loss_fn}")
+def forward_mtr_batch(
+    model: MTRPlayerPredictor,
+    batch: Dict[str, torch.Tensor],
+    device: torch.device,
+) -> Dict[str, object]:
+    voxel_grid = batch["voxel_grid"].to(device, non_blocking=True) if "voxel_grid" in batch else None
+    bev_flags = batch["bev_flags"].to(device, non_blocking=True) if "bev_flags" in batch else None
+    entity_main_hand = batch["entity_main_hand"].to(device, non_blocking=True) if "entity_main_hand" in batch else None
+    return model(
+        target_cont=batch["target_cont"].to(device, non_blocking=True),
+        target_main_hand=batch["target_main_hand"].to(device, non_blocking=True),
+        target_off_hand=batch["target_off_hand"].to(device, non_blocking=True),
+        target_mask=batch["target_mask"].to(device, non_blocking=True),
+        history_dt_sec=batch["history_dt_sec"].to(device, non_blocking=True),
+        entity_feats=batch["entity_feats"].to(device, non_blocking=True),
+        entity_types=batch["entity_types"].to(device, non_blocking=True),
+        entity_pos_t0=batch["entity_pos_t0"].to(device, non_blocking=True),
+        entity_mask=batch["entity_mask"].to(device, non_blocking=True),
+        floor_map=batch["floor_map"].to(device, non_blocking=True),
+        ceil_map=batch["ceil_map"].to(device, non_blocking=True),
+        poi_map=batch["poi_map"].to(device, non_blocking=True),
+        gamemode=batch["gamemode"].to(device, non_blocking=True),
+        voxel_grid=voxel_grid,
+        bev_flags=bev_flags,
+        entity_main_hand=entity_main_hand,
+    )
 
 
 @torch.no_grad()
-def validate(model, dataloader, device, verbose: bool = True, loss_fn: str = "mdn_beta_nll"):
-    """
-    Run validation and compute detailed metrics.
-
-    Returns dict with:
-      - loss: mean validation loss
-      - accuracy_03, accuracy_1, accuracy_5: fraction of predictions within threshold
-      - alpha_error: P(sigma > threshold | error < threshold)
-      - beta_error: P(sigma < threshold | error > threshold)
-      - per-horizon breakdowns
-    """
+def evaluate(
+    model: MTRPlayerPredictor,
+    loader: DataLoader,
+    device: torch.device,
+    reg_type: str = "beta_nll",
+    beta_nll: float = 0.5,
+    time_normalize_wta: bool = True,
+    soft_cls_temp: Optional[float] = 0.5,
+    lambda_cls: float = 1.0,
+    lambda_beh: float = 0.5,
+    lambda_ortho: float = 0.5,
+) -> Dict[str, float]:
     model.eval()
 
-    all_mu = []
-    all_sigma = []
-    all_targets = []
-    all_horizons = []
-    all_pi_entropy = []
-    total_loss = 0.0
-    n_batches = 0
+    total_n = 0
+    loss_sum = 0.0
+    reg_sum = 0.0
+    cls_sum = 0.0
+    beh_sum = 0.0
 
-    for batch in dataloader:
-        pi_logits, mu_mdn, sigma_mdn = forward_batch(model, batch, device)
-        targets = batch["labels"].to(device)
-        loss = _compute_loss(loss_fn, pi_logits, mu_mdn, sigma_mdn, targets)
+    min_ade_1s_sum = 0.0
+    min_fde_1s_sum = 0.0
+    min_ade_5s_sum = 0.0
+    min_fde_5s_sum = 0.0
 
-        total_loss += loss.item()
-        n_batches += 1
+    top1_ade_1s_sum = 0.0
+    top1_fde_1s_sum = 0.0
+    top1_ade_5s_sum = 0.0
+    top1_fde_5s_sum = 0.0
 
-        point_mu = mdn_best_mode_prediction(pi_logits, mu_mdn)
-        point_sigma = mdn_total_uncertainty(pi_logits, mu_mdn, sigma_mdn)
-        entropy = mdn_pi_entropy(pi_logits)
+    brier_sum = 0.0
+    top1_acc_sum = 0.0
+    entropy_sum = 0.0
 
-        all_mu.append(point_mu.cpu())
-        all_sigma.append(point_sigma.cpu())
-        all_targets.append(targets.cpu())
-        all_horizons.append(batch["y_horizons"])
-        all_pi_entropy.append(entropy.cpu())
+    beh_tp = None
+    beh_fp = None
+    beh_fn = None
 
-    if n_batches == 0:
-        return {"loss": float("inf")}
-
-    all_mu = torch.cat(all_mu, dim=0)
-    all_sigma = torch.cat(all_sigma, dim=0)
-    all_targets = torch.cat(all_targets, dim=0)
-    all_horizons = torch.cat(all_horizons, dim=0)
-    all_pi_entropy = torch.cat(all_pi_entropy, dim=0)
-
-    mu_flat = all_mu.reshape(-1, 3)
-    sigma_flat = all_sigma.reshape(-1, 3)
-    target_flat = all_targets.reshape(-1, 3)
-    horizon_flat = all_horizons.reshape(-1)
-    pi_entropy_flat = all_pi_entropy.reshape(-1)
-
-    error = (mu_flat - target_flat).abs()
-    error_3d = error.norm(dim=-1)
-
-    def accuracy_at(thresh):
-        return (error_3d <= thresh).float().mean().item()
-
-    acc_03 = accuracy_at(0.3)
-    acc_1 = accuracy_at(1.0)
-    acc_5 = accuracy_at(5.0)
-
-    sigma_mean = sigma_flat.mean(dim=-1)
-    error_thresh = 1.0
-    sigma_thresh = 1.0
-
-    is_correct = error_3d < error_thresh
-    is_confident = sigma_mean < sigma_thresh
-
-    if is_correct.sum() > 0:
-        alpha_error = (~is_confident & is_correct).float().sum().item() / is_correct.sum().item()
-    else:
-        alpha_error = 0.0
-
-    if (~is_correct).sum() > 0:
-        beta_error = (is_confident & ~is_correct).float().sum().item() / (~is_correct).sum().item()
-    else:
-        beta_error = 0.0
-
-    horizon_groups = {
-        "Y=1-5 (0.2-1.0s)": (1, 5),
-        "Y=6-10 (1.2-2.0s)": (6, 10),
-        "Y=11-15 (2.2-3.0s)": (11, 15),
-    }
-
-    per_horizon = {}
-    for group_name, (lo, hi) in horizon_groups.items():
-        mask = (horizon_flat >= lo) & (horizon_flat <= hi)
-        if mask.sum() == 0:
-            continue
-
-        g_error_3d = error_3d[mask]
-        g_sigma_mean = sigma_mean[mask]
-        g_entropy = pi_entropy_flat[mask]
-
-        g_acc_03 = (g_error_3d <= 0.3).float().mean().item()
-        g_acc_1 = (g_error_3d <= 1.0).float().mean().item()
-        g_acc_5 = (g_error_3d <= 5.0).float().mean().item()
-        g_mean_err = g_error_3d.mean().item()
-        g_mean_sigma = g_sigma_mean.mean().item()
-
-        g_correct = g_error_3d < error_thresh
-        g_confident = g_sigma_mean < sigma_thresh
-
-        if g_correct.sum() > 0:
-            g_alpha = (~g_confident & g_correct).float().sum().item() / g_correct.sum().item()
+    for batch in loader:
+        gt = batch["future_traj"].to(device, non_blocking=True)       # [B, T, 3]
+        beh_gt = batch["behavior_labels"].to(device, non_blocking=True)
+        if "ego_ray_dir" in batch:
+            ego_ray = batch["ego_ray_dir"].to(device, non_blocking=True)
         else:
-            g_alpha = 0.0
+            ego_ray = sample_random_player_ray(
+                batch["entity_pos_t0"].to(device, non_blocking=True),
+                batch["entity_types"].to(device, non_blocking=True),
+                batch["entity_mask"].to(device, non_blocking=True),
+            )
+        B = gt.size(0)
 
-        if (~g_correct).sum() > 0:
-            g_beta = (g_confident & ~g_correct).float().sum().item() / (~g_correct).sum().item()
-        else:
-            g_beta = 0.0
+        outputs = forward_mtr_batch(model, batch, device)
+        _, stats = mtr_loss(
+            outputs,
+            gt,
+            behavior_targets=beh_gt,
+            ego_ray_dir=ego_ray,
+            reg_type=reg_type,
+            beta_nll=beta_nll,
+            time_normalize_wta=time_normalize_wta,
+            soft_cls_temp=soft_cls_temp,
+            soft_wta_temp=None,
+            lambda_cls=lambda_cls,
+            lambda_beh=lambda_beh,
+            lambda_ortho=lambda_ortho,
+        )
+        loss_sum += stats["loss"] * B
+        reg_sum += stats["reg_loss"] * B
+        cls_sum += stats["cls_loss"] * B
+        beh_sum += stats["beh_loss"] * B
 
-        per_horizon[group_name] = {
-            "acc_03": g_acc_03,
-            "acc_1": g_acc_1,
-            "acc_5": g_acc_5,
-            "mean_error": g_mean_err,
-            "mean_sigma": g_mean_sigma,
-            "mean_pi_entropy": g_entropy.mean().item(),
-            "alpha_error": g_alpha,
-            "beta_error": g_beta,
-            "n_samples": int(mask.sum().item()),
-        }
+        trajs = outputs["trajs"]             # [B, K, T, 3]
+        mode_logits = outputs["mode_logits"] # [B, K]
+        probs = F.softmax(mode_logits, dim=-1)  # [B, K]
 
+        # Per-waypoint L2 error: [B, K, T]
+        dists = torch.linalg.norm(trajs - gt.unsqueeze(1), dim=-1)
+        ade_5s_k = dists.mean(dim=-1)                       # [B, K]
+        fde_5s_k = dists[:, :, -1]                          # [B, K]
+        ade_1s_k = dists[:, :, : IDX_1S + 1].mean(dim=-1)   # [B, K]
+        fde_1s_k = dists[:, :, IDX_1S]                      # [B, K]
+
+        # Oracle (min-of-K) metrics
+        winner_idx = ade_5s_k.argmin(dim=-1)  # [B]
+        min_ade_5s_sum += ade_5s_k.min(dim=-1).values.sum().item()
+        min_fde_5s_sum += fde_5s_k.min(dim=-1).values.sum().item()
+        min_ade_1s_sum += ade_1s_k.min(dim=-1).values.sum().item()
+        min_fde_1s_sum += fde_1s_k.min(dim=-1).values.sum().item()
+
+        # Top-1 predicted mode metrics
+        top1_idx = probs.argmax(dim=-1)  # [B]
+        gather_i = top1_idx.unsqueeze(1)
+        top1_ade_5s_sum += ade_5s_k.gather(1, gather_i).sum().item()
+        top1_fde_5s_sum += fde_5s_k.gather(1, gather_i).sum().item()
+        top1_ade_1s_sum += ade_1s_k.gather(1, gather_i).sum().item()
+        top1_fde_1s_sum += fde_1s_k.gather(1, gather_i).sum().item()
+
+        # Mode probability calibration (multi-class Brier score + accuracy + entropy)
+        one_hot_winner = F.one_hot(winner_idx, num_classes=probs.size(-1)).float()
+        brier_sum += ((probs - one_hot_winner) ** 2).sum(dim=-1).sum().item()
+        top1_acc_sum += (top1_idx == winner_idx).float().sum().item()
+        entropy_sum += (-(probs * torch.log(probs.clamp(min=1e-8))).sum(dim=-1)).sum().item()
+
+        # Behavior F1 accumulators (uses mixture-weighted per-mode probabilities)
+        beh_probs = outputs.get("behavior_probs")
+        if beh_probs is None and outputs.get("behavior_logits") is not None:
+            beh_probs = torch.sigmoid(outputs["behavior_logits"])
+        if beh_probs is not None:
+            preds = (beh_probs >= 0.5).float()
+            tp = (preds * beh_gt).sum(dim=0)
+            fp = (preds * (1.0 - beh_gt)).sum(dim=0)
+            fn = ((1.0 - preds) * beh_gt).sum(dim=0)
+            if beh_tp is None:
+                beh_tp, beh_fp, beh_fn = tp, fp, fn
+            else:
+                beh_tp += tp
+                beh_fp += fp
+                beh_fn += fn
+
+        total_n += B
+
+    denom = max(1, total_n)
     metrics = {
-        "loss": total_loss / n_batches,
-        "acc_03": acc_03,
-        "acc_1": acc_1,
-        "acc_5": acc_5,
-        "alpha_error": alpha_error,
-        "beta_error": beta_error,
-        "mean_error_3d": error_3d.mean().item(),
-        "mean_sigma": sigma_mean.mean().item(),
-        "mean_pi_entropy": pi_entropy_flat.mean().item(),
-        "per_horizon": per_horizon,
+        "loss": loss_sum / denom,
+        "reg_loss": reg_sum / denom,
+        "cls_loss": cls_sum / denom,
+        "beh_loss": beh_sum / denom,
+        "minADE6@1s": min_ade_1s_sum / denom,
+        "minFDE6@1s": min_fde_1s_sum / denom,
+        "minADE6@5s": min_ade_5s_sum / denom,
+        "minFDE6@5s": min_fde_5s_sum / denom,
+        "top1_ADE@1s": top1_ade_1s_sum / denom,
+        "top1_FDE@1s": top1_fde_1s_sum / denom,
+        "top1_ADE@5s": top1_ade_5s_sum / denom,
+        "top1_FDE@5s": top1_fde_5s_sum / denom,
+        "mode_brier": brier_sum / denom,
+        "mode_top1_acc": top1_acc_sum / denom,
+        "mode_entropy": entropy_sum / denom,
     }
 
-    if verbose:
-        print_metrics(metrics)
+    if beh_tp is not None:
+        f1_per_cls = (2.0 * beh_tp) / (2.0 * beh_tp + beh_fp + beh_fn + 1e-8)
+        metrics["beh_macro_f1"] = float(f1_per_cls.mean().item())
+        beh_names = BEHAVIOR_NAMES_V2 if len(f1_per_cls) == len(BEHAVIOR_NAMES_V2) else BEHAVIOR_NAMES
+        for i, name in enumerate(beh_names[: len(f1_per_cls)]):
+            metrics[f"beh_f1_{name}"] = float(f1_per_cls[i].item())
 
-    model.train()
     return metrics
-
-
-def print_metrics(metrics: dict):
-    """Pretty-print validation metrics."""
-    print(f"\n{'='*70}")
-    print(f"  Validation Loss:     {metrics['loss']:.4f}")
-    print(f"  Mean 3D Error:       {metrics['mean_error_3d']:.4f} blocks")
-    print(f"  Mean Sigma:          {metrics['mean_sigma']:.4f}")
-    print(f"  Mean Pi Entropy:     {metrics['mean_pi_entropy']:.4f}")
-    print(f"  Accuracy (±0.3):     {metrics['acc_03']*100:.1f}%")
-    print(f"  Accuracy (±1.0):     {metrics['acc_1']*100:.1f}%")
-    print(f"  Accuracy (±5.0):     {metrics['acc_5']*100:.1f}%")
-    print(f"  Alpha Error:         {metrics['alpha_error']*100:.1f}%  "
-          f"(uncertain when correct)")
-    print(f"  Beta Error:          {metrics['beta_error']*100:.1f}%  "
-          f"(confident when wrong)")
-    print(f"{'='*70}")
-
-    if "per_horizon" in metrics:
-        for group_name, gm in metrics["per_horizon"].items():
-            print(f"\n  {group_name} (n={gm['n_samples']})")
-            print(f"    Mean Error:      {gm['mean_error']:.4f} blocks")
-            print(f"    Mean Sigma:      {gm['mean_sigma']:.4f}")
-            print(f"    Pi Entropy:      {gm['mean_pi_entropy']:.4f}")
-            print(f"    Acc ±0.3:        {gm['acc_03']*100:.1f}%")
-            print(f"    Acc ±1.0:        {gm['acc_1']*100:.1f}%")
-            print(f"    Acc ±5.0:        {gm['acc_5']*100:.1f}%")
-            print(f"    Alpha Error:     {gm['alpha_error']*100:.1f}%")
-            print(f"    Beta Error:      {gm['beta_error']*100:.1f}%")
-    print()
-
-
-# ============================================================================
-# Learning Rate Schedule: Linear warmup + cosine decay
-# ============================================================================
-
-class WarmupCosineScheduler:
-    def __init__(self, optimizer, warmup_steps: int, total_steps: int,
-                 lr_max: float, lr_min: float = 1e-6):
-        self.optimizer = optimizer
-        self.warmup_steps = warmup_steps
-        self.total_steps = total_steps
-        self.lr_max = lr_max
-        self.lr_min = lr_min
-        self.step_count = 0
-
-    def step(self):
-        self.step_count += 1
-        if self.step_count <= self.warmup_steps:
-            lr = self.lr_max * self.step_count / self.warmup_steps
-        else:
-            progress = (self.step_count - self.warmup_steps) / max(
-                1, self.total_steps - self.warmup_steps
-            )
-            lr = self.lr_min + 0.5 * (self.lr_max - self.lr_min) * (
-                1.0 + math.cos(math.pi * progress)
-            )
-        for pg in self.optimizer.param_groups:
-            pg["lr"] = lr
-        return lr
-
-    def get_lr(self):
-        return self.optimizer.param_groups[0]["lr"]
 
 
 # ============================================================================
 # Training Loop
 # ============================================================================
 
-def train(
-    model: PlayerPredictionModel,
-    train_loader: DataLoader,
-    val_loader: DataLoader,
+def train_one_epoch(
+    model: MTRPlayerPredictor,
+    loader: DataLoader,
+    optimizer: torch.optim.Optimizer,
     device: torch.device,
-    loss_fn: str = "mdn_beta_nll",
-    train_target: str = "both",
-    epochs: int = 30,
-    lr: float = 3e-4,
-    weight_decay: float = 1e-4,
-    val_every_steps: int = 500,
-    output_dir: str = "./checkpoints",
+    epoch: int,
+    soft_wta_epochs: int = 3,
+    reg_type: str = "beta_nll",
+    beta_nll: float = 0.5,
+    time_normalize_wta: bool = True,
+    soft_cls_temp: Optional[float] = 0.5,
+    lambda_cls: float = 1.0,
+    lambda_beh: float = 0.5,
+    lambda_ortho: float = 0.5,
+    bridging_reg_weight: float = 1.0,
     grad_clip: float = 1.0,
-):
-    os.makedirs(output_dir, exist_ok=True)
-    
-    # Freeze heads based on train_target
-    if train_target == "mu":
-        for param in model.pred_head_sigma.parameters():
-            param.requires_grad = False
-    elif train_target == "sigma":
-        for param in model.pred_head_mu.parameters():
-            param.requires_grad = False
-
-    model.to(device)
+) -> Dict[str, float]:
     model.train()
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-    total_steps = epochs * len(train_loader)
-    warmup_steps = min(1000, total_steps // 10)
-    scheduler = WarmupCosineScheduler(optimizer, warmup_steps, total_steps, lr)
+    # Soft WTA warmup for epochs 1..soft_wta_epochs, then hard Min-of-K
+    if epoch <= soft_wta_epochs and soft_wta_epochs > 0:
+        soft_temp = max(0.3, 1.0 - 0.25 * (epoch - 1))
+    else:
+        soft_temp = None
 
-    best_val_loss = float("inf")
-    global_step = 0
-    running_loss = 0.0
-    log_interval = 50
+    total_n = 0
+    sums = {"loss": 0.0, "reg_loss": 0.0, "cls_loss": 0.0, "beh_loss": 0.0}
 
-    print(f"\nTraining: {epochs} epochs, {len(train_loader)} batches/epoch, "
-          f"{total_steps} total steps")
-    print(f"Warmup: {warmup_steps} steps, Validate every: {val_every_steps} steps")
-    print(f"Device: {device}\n")
+    for batch in loader:
+        gt = batch["future_traj"].to(device, non_blocking=True)
+        beh_gt = batch["behavior_labels"].to(device, non_blocking=True)
+        if "ego_ray_dir" in batch:
+            ego_ray = batch["ego_ray_dir"].to(device, non_blocking=True)
+        else:
+            ego_ray = sample_random_player_ray(
+                batch["entity_pos_t0"].to(device, non_blocking=True),
+                batch["entity_types"].to(device, non_blocking=True),
+                batch["entity_mask"].to(device, non_blocking=True),
+            )
+        B = gt.size(0)
 
-    # Initial validation
-    print("--- Initial Validation ---")
-    val_metrics = validate(model, val_loader, device, loss_fn=loss_fn)
+        sample_reg_weights = None
+        if bridging_reg_weight != 1.0 and "is_bridging" in batch:
+            is_br = batch["is_bridging"].to(device, non_blocking=True)
+            sample_reg_weights = torch.where(
+                is_br,
+                gt.new_full((B,), float(bridging_reg_weight)),
+                gt.new_ones((B,)),
+            )
 
-    for epoch in range(1, epochs + 1):
-        epoch_start = time.time()
-        epoch_loss = 0.0
-        epoch_steps = 0
+        optimizer.zero_grad(set_to_none=True)
+        outputs = forward_mtr_batch(model, batch, device)
+        loss, stats = mtr_loss(
+            outputs,
+            gt,
+            behavior_targets=beh_gt,
+            ego_ray_dir=ego_ray,
+            reg_type=reg_type,
+            beta_nll=beta_nll,
+            time_normalize_wta=time_normalize_wta,
+            soft_cls_temp=soft_cls_temp,
+            soft_wta_temp=soft_temp,
+            lambda_cls=lambda_cls,
+            lambda_beh=lambda_beh,
+            lambda_ortho=lambda_ortho,
+            sample_reg_weights=sample_reg_weights,
+        )
+        loss.backward()
+        if grad_clip > 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+        optimizer.step()
 
-        for batch_idx, batch in enumerate(train_loader):
-            pi_logits, mu_mdn, sigma_mdn = forward_batch(model, batch, device)
-            targets = batch["labels"].to(device)
-            loss = _compute_loss(loss_fn, pi_logits, mu_mdn, sigma_mdn, targets)
+        for k in sums:
+            sums[k] += stats[k] * B
+        total_n += B
 
-            optimizer.zero_grad()
-            loss.backward()
+    denom = max(1, total_n)
+    return {k: v / denom for k, v in sums.items()}
 
-            # Gradient clipping
-            if grad_clip > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-
-            optimizer.step()
-            current_lr = scheduler.step()
-
-            running_loss += loss.item()
-            epoch_loss += loss.item()
-            epoch_steps += 1
-            global_step += 1
-
-            # Log
-            if global_step % log_interval == 0:
-                avg = running_loss / log_interval
-                print(f"  [step {global_step:>6d}] loss={avg:.4f}  lr={current_lr:.2e}")
-                running_loss = 0.0
-
-            # Periodic validation
-            if global_step % val_every_steps == 0:
-                print(f"\n--- Validation at step {global_step} ---")
-                val_metrics = validate(model, val_loader, device, loss_fn=loss_fn)
-
-                if val_metrics["loss"] < best_val_loss:
-                    best_val_loss = val_metrics["loss"]
-                    save_path = os.path.join(output_dir, "best_model.pt")
-                    torch.save({
-                        "model_state_dict": model.state_dict(),
-                        "optimizer_state_dict": optimizer.state_dict(),
-                        "global_step": global_step,
-                        "epoch": epoch,
-                        "val_loss": best_val_loss,
-                        "config": model.cfg,
-                        "model_size": f"d{model.cfg.tf.d_model}_L{model.cfg.tf.n_layers}_H{model.cfg.tf.n_heads}",
-                        "loss_fn": loss_fn,
-                        "mixture_components": model.cfg.head.mixture_components,
-                        "scalar_feature_dim": model.cfg.embed.base_scalar_features,
-                        "effective_scalar_dim": model.cfg.embed.num_scalar_features,
-                    }, save_path)
-                    print(f"  New best model saved (val_loss={best_val_loss:.4f})")
-                else:
-                    print(f"  No improvement (best={best_val_loss:.4f})")
-
-        # End of epoch
-        epoch_time = time.time() - epoch_start
-        avg_epoch_loss = epoch_loss / max(epoch_steps, 1)
-        print(f"\n--- Epoch {epoch}/{epochs} complete in {epoch_time:.1f}s "
-              f"(avg loss={avg_epoch_loss:.4f}) ---")
-
-        # Epoch-end validation
-        print(f"\n--- Epoch {epoch} Validation ---")
-        val_metrics = validate(model, val_loader, device, loss_fn=loss_fn)
-
-        if val_metrics["loss"] < best_val_loss:
-            best_val_loss = val_metrics["loss"]
-            save_path = os.path.join(output_dir, "best_model.pt")
-            torch.save({
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "global_step": global_step,
-                "epoch": epoch,
-                "val_loss": best_val_loss,
-                "config": model.cfg,
-                "model_size": f"d{model.cfg.tf.d_model}_L{model.cfg.tf.n_layers}_H{model.cfg.tf.n_heads}",
-                "loss_fn": loss_fn,
-                "mixture_components": model.cfg.head.mixture_components,
-                "scalar_feature_dim": model.cfg.embed.base_scalar_features,
-                "effective_scalar_dim": model.cfg.embed.num_scalar_features,
-            }, save_path)
-            print(f"  New best model saved (val_loss={best_val_loss:.4f})")
-
-        # Periodic checkpoint
-        ckpt_path = os.path.join(output_dir, f"checkpoint_epoch{epoch}.pt")
-        torch.save({
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": optimizer.state_dict(),
-            "global_step": global_step,
-            "epoch": epoch,
-            "val_loss": val_metrics["loss"],
-            "config": model.cfg,
-            "model_size": f"d{model.cfg.tf.d_model}_L{model.cfg.tf.n_layers}_H{model.cfg.tf.n_heads}",
-            "loss_fn": loss_fn,
-            "mixture_components": model.cfg.head.mixture_components,
-            "scalar_feature_dim": model.cfg.embed.base_scalar_features,
-            "effective_scalar_dim": model.cfg.embed.num_scalar_features,
-        }, ckpt_path)
-
-    print(f"\nTraining complete. Best validation loss: {best_val_loss:.4f}")
-    return model
-
-
-# ============================================================================
-# CLI
-# ============================================================================
 
 def main():
-    parser = argparse.ArgumentParser(description="Enshuu-Neo Training")
-    parser.add_argument("--train-data", required=True,
-                        help="Path to train NPZ directory")
-    parser.add_argument("--test-data", required=True,
-                        help="Path to test NPZ directory")
-    parser.add_argument("--output", default="./checkpoints",
-                        help="Output directory for checkpoints")
-    parser.add_argument("--model-size", type=str, choices=["small", "medium", "large"], default="medium")
+    parser = argparse.ArgumentParser(description="Train MTR Minecraft PvP Trajectory Predictor")
+    parser.add_argument("--train-data", type=str, required=True, help="Directory with train shard_*.npz")
+    parser.add_argument("--test-data", type=str, required=True, help="Directory with test shard_*.npz")
+    parser.add_argument("--anchors", type=str, default=None, help="Path to anchors.npy (auto-computed if omitted)")
+    parser.add_argument("--output", type=str, default="./checkpoints_mtr", help="Checkpoint output directory")
+    parser.add_argument("--preset", choices=["base", "medium", "large"], default="base")
+    parser.add_argument("--num-modes", type=int, default=8, help="Number of trajectory modes K")
+    parser.add_argument("--bridging-reg-weight", type=float, default=2.5, help="Regression-only loss weight multiplier for active bridging samples (1.0=off)")
+    parser.add_argument("--anchor-bridging-weight", type=float, default=3.0, help="Bridging weight multiplier when auto-fitting k-Means anchors")
+    parser.add_argument("--use-voxel", action="store_true", help="Enable 3D voxel branch (auto-enabled if v2 shards present)")
+    parser.add_argument("--no-voxel", action="store_true", help="Disable 3D voxel branch even if voxel_grid is present")
+    parser.add_argument("--sample-in-layer0", action="store_true", help="Enable map grid_sample in decoder layer 1")
     parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--loss", type=str, choices=["mdn_beta_nll", "mdn_nll", "gnll", "beta_nll"], default="mdn_beta_nll")
-    parser.add_argument("--train-target", type=str, choices=["mu", "sigma", "both"], default="both")
+    parser.add_argument("--resume", type=str, default=None, help="Optional checkpoint path to resume from")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--weight-decay", type=float, default=1e-4)
-    parser.add_argument("--val-every", type=int, default=500,
-                        help="Validate every N steps")
-    parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--weight-decay", type=float, default=1e-2)
+    parser.add_argument("--soft-wta-epochs", type=int, default=3)
+    parser.add_argument("--reg-type", choices=["beta_nll", "gaussian_nll", "huber"], default="beta_nll")
+    parser.add_argument("--beta-nll", type=float, default=0.5)
+    parser.add_argument("--soft-cls-temp", type=float, default=0.5, help="Soft-target mode CE temp (<=0 for hard CE)")
+    parser.add_argument("--no-time-norm-wta", action="store_true")
+    parser.add_argument("--gamemode-dropout", type=float, default=0.3)
+    parser.add_argument("--balance-gamemodes", action="store_true", help="Use inverse-sqrt WeightedRandomSampler")
+    parser.add_argument("--lambda-cls", type=float, default=1.0)
+    parser.add_argument("--lambda-beh", type=float, default=0.5)
+    parser.add_argument("--lambda-ortho", type=float, default=0.5)
     parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument("--resume", type=str, default=None,
-                        help="Path to checkpoint to resume from")
+    parser.add_argument("--no-x-flip", action="store_true")
+    parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
-    # Device
-    if torch.cuda.is_available():
-        device = torch.device("cuda")
-    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        device = torch.device("mps")
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else ""))
+
+    train_ds = MTRDataset(args.train_data, augment_x_flip=not args.no_x_flip)
+    val_ds = MTRDataset(args.test_data, augment_x_flip=False)
+
+    # Load or compute k-Means anchors
+    anchor_path = args.anchors
+    if anchor_path is None:
+        candidate = Path(args.train_data).parent / "anchors.npy"
+        if candidate.exists():
+            anchor_path = str(candidate)
+
+    if anchor_path and os.path.exists(anchor_path):
+        anchors_np = np.load(anchor_path)
+        num_modes = int(anchors_np.shape[0])
+        print(f"Loaded k-Means anchors {anchors_np.shape} from {anchor_path}")
     else:
-        device = torch.device("cpu")
+        num_modes = args.num_modes
+        print(f"Fitting {num_modes} weighted x-flip k-Means anchors on training trajectories...")
+        all_gms = np.concatenate([s["gamemode"] for s in train_ds.shards], axis=0)
+        all_br = np.concatenate([s["is_bridging"] for s in train_ds.shards], axis=0)
+        anchor_w = compute_anchor_sample_weights(
+            all_gms,
+            bridging_mask=all_br,
+            balance_gamemodes=True,
+            bridging_weight=args.anchor_bridging_weight,
+        )
+        anchors_np = compute_kmeans_anchors(
+            train_ds.get_all_future_trajs(),
+            num_modes=num_modes,
+            seed=args.seed,
+            include_x_flip=True,
+            weights=anchor_w,
+        )
+        os.makedirs(args.output, exist_ok=True)
+        save_p = os.path.join(args.output, "anchors.npy")
+        np.save(save_p, anchors_np)
+        print(f"Saved fitted anchors -> {save_p}")
 
-    print(f"Using device: {device}")
+    # Auto-detect v1 vs v2 schema, BEV size, and voxel presence from first shard
+    s0 = train_ds.shards[0]
+    bev_size = int(s0["floor_map"].shape[-1])
+    bev_radius = bev_size / 2.0
+    target_cont_dim = int(s0["target_cont"].shape[-1])
+    entity_feat_dim = int(s0["entity_feats"].shape[-1])
+    num_behaviors = int(s0["behavior_labels"].shape[-1])
+    schema_ver = int(s0["schema_version"])
+    has_voxel = s0["voxel_grid"] is not None
+    use_voxel = (args.use_voxel or has_voxel) and not args.no_voxel
 
-    # Data
-    train_ds = PlayerDataset(args.train_data)
-    test_ds = PlayerDataset(args.test_data)
+    extra_overrides: Dict[str, object] = {}
+    if schema_ver >= 2:
+        has_ent_mh = s0["entity_main_hand"] is not None
+        extra_overrides.update(
+            poi_num_classes=POI_NUM_CLASSES_V2,
+            voxel_num_classes=VOXEL_NUM_CLASSES_V2,
+            item_num_classes=ITEM_NUM_CLASSES_V2,
+            entity_num_types=ENTITY_NUM_TYPES_V2,
+            use_entity_item_embed=has_ent_mh,
+            entity_input_norm=has_ent_mh,
+        )
 
-    train_loader = DataLoader(
-        train_ds, batch_size=args.batch_size, shuffle=True,
-        collate_fn=collate_fn, num_workers=args.num_workers,
-        pin_memory=(device.type == "cuda"), drop_last=True,
+    cfg = get_mtr_config(
+        args.preset,
+        num_modes=num_modes,
+        target_cont_dim=target_cont_dim,
+        entity_feat_dim=entity_feat_dim,
+        num_behaviors=num_behaviors,
+        gamemode_dropout=args.gamemode_dropout,
+        use_voxel=use_voxel,
+        sample_in_layer0=args.sample_in_layer0,
+        bev_size=bev_size,
+        bev_radius=bev_radius,
+        **extra_overrides,
     )
+    model = MTRPlayerPredictor(cfg, anchors=torch.from_numpy(anchors_np)).to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"MTRPlayerPredictor (v{schema_ver} {args.preset}, K={num_modes}, bev={bev_size}, voxel={use_voxel}): {n_params:,} params")
+
+    if args.balance_gamemodes:
+        sample_weights = train_ds.get_gamemode_sample_weights()
+        sampler = WeightedRandomSampler(sample_weights, num_samples=len(train_ds), replacement=True)
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=args.batch_size,
+            sampler=sampler,
+            num_workers=args.num_workers,
+            pin_memory=(device.type == "cuda"),
+            drop_last=True,
+        )
+    else:
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=args.batch_size,
+            shuffle=True,
+            num_workers=args.num_workers,
+            pin_memory=(device.type == "cuda"),
+            drop_last=True,
+        )
     val_loader = DataLoader(
-        test_ds, batch_size=args.batch_size * 2, shuffle=False,
-        collate_fn=collate_fn, num_workers=args.num_workers,
+        val_ds,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
         pin_memory=(device.type == "cuda"),
     )
 
-    # Model
-    from model import get_config
-    cfg = get_config(args.model_size)
-    model = PlayerPredictionModel(cfg)
-    total_params = sum(p.numel() for p in model.parameters())
-    print(f"Model parameters: {total_params:,}")
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
 
-    # Resume
-    if args.resume:
-        print(f"Resuming from {args.resume}")
-        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
-        model.load_state_dict(ckpt["model_state_dict"])
-        print(f"  Loaded from epoch {ckpt.get('epoch', '?')}, "
-              f"step {ckpt.get('global_step', '?')}")
+    os.makedirs(args.output, exist_ok=True)
+    start_epoch = 1
+    best_min_ade_5s = float("inf")
 
-    # Train
-    train(loss_fn=args.loss, train_target=args.train_target,
-        model=model,
-        train_loader=train_loader,
-        val_loader=val_loader,
-        device=device,
-        epochs=args.epochs,
-        lr=args.lr,
-        weight_decay=args.weight_decay,
-        val_every_steps=args.val_every,
-        output_dir=args.output,
-        grad_clip=args.grad_clip,
-    )
+    if args.resume and os.path.exists(args.resume):
+        ckpt_in = torch.load(args.resume, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt_in["model_state_dict"])
+        optimizer.load_state_dict(ckpt_in["optimizer_state_dict"])
+        start_epoch = int(ckpt_in.get("epoch", 0)) + 1
+        for _ in range(start_epoch - 1):
+            scheduler.step()
+        best_min_ade_5s = float(ckpt_in.get("val_metrics", {}).get("minADE6@5s", float("inf")))
+        print(f"Resumed from {args.resume} -> continuing at epoch {start_epoch}/{args.epochs}")
+
+    for epoch in range(start_epoch, args.epochs + 1):
+        t0 = time.perf_counter()
+        soft_cls = args.soft_cls_temp if args.soft_cls_temp > 0 else None
+        tr_stats = train_one_epoch(
+            model,
+            train_loader,
+            optimizer,
+            device,
+            epoch=epoch,
+            soft_wta_epochs=args.soft_wta_epochs,
+            reg_type=args.reg_type,
+            beta_nll=args.beta_nll,
+            time_normalize_wta=not args.no_time_norm_wta,
+            soft_cls_temp=soft_cls,
+            lambda_cls=args.lambda_cls,
+            lambda_beh=args.lambda_beh,
+            lambda_ortho=args.lambda_ortho,
+            bridging_reg_weight=args.bridging_reg_weight,
+        )
+        scheduler.step()
+        val_metrics = evaluate(
+            model,
+            val_loader,
+            device,
+            reg_type=args.reg_type,
+            beta_nll=args.beta_nll,
+            time_normalize_wta=not args.no_time_norm_wta,
+            soft_cls_temp=soft_cls,
+            lambda_cls=args.lambda_cls,
+            lambda_beh=args.lambda_beh,
+            lambda_ortho=args.lambda_ortho,
+        )
+        dt = time.perf_counter() - t0
+        lr_now = scheduler.get_last_lr()[0]
+
+        print(
+            f"Epoch {epoch:02d}/{args.epochs} ({dt:.1f}s, lr={lr_now:.2e}) | "
+            f"tr_loss={tr_stats['loss']:.4f} | val_loss={val_metrics['loss']:.4f} | "
+            f"minADE6@1s={val_metrics['minADE6@1s']:.3f} minFDE6@1s={val_metrics['minFDE6@1s']:.3f} | "
+            f"minADE6@5s={val_metrics['minADE6@5s']:.3f} minFDE6@5s={val_metrics['minFDE6@5s']:.3f} | "
+            f"top1ADE@5s={val_metrics['top1_ADE@5s']:.3f} brier={val_metrics['mode_brier']:.3f} "
+            f"ent={val_metrics['mode_entropy']:.2f} behF1={val_metrics.get('beh_macro_f1', 0.0):.3f}"
+        )
+
+        ckpt = {
+            "epoch": epoch,
+            "config": dataclasses.asdict(cfg),
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "val_metrics": val_metrics,
+        }
+        torch.save(ckpt, os.path.join(args.output, f"checkpoint_epoch{epoch}.pt"))
+
+        if val_metrics["minADE6@5s"] < best_min_ade_5s:
+            best_min_ade_5s = val_metrics["minADE6@5s"]
+            torch.save(ckpt, os.path.join(args.output, "best_model.pt"))
+            print(f"  -> New best model saved (minADE6@5s = {best_min_ade_5s:.4f})")
 
 
 if __name__ == "__main__":
