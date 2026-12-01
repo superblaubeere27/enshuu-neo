@@ -18,7 +18,7 @@ Trainierte Modelldateien (`.pt`) sind nicht Teil des Git-Repositories und müsse
 ### 1. Repository klonen
 
 ```bash
-git clone <REPO-URL>
+git clone https://github.com/superblaubeere27/enshuu-neo.git
 cd enshuu-neo
 ```
 
