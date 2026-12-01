@@ -22,38 +22,35 @@ git clone <REPO-URL>
 cd enshuu-neo
 ```
 
-### 2. Modelldatei manuell bereitstellen
+### 2. Modelldateien manuell bereitstellen
 
-Lege deine trainierte MTR-Modelldatei (`.pt`) im Repository ab — z. B. unter `models/best_model.pt`:
+Lege deine trainierte MTR-Modelldatei und (optional) dein Decision-Modell (`.pt`) im Repository ab — z. B. unter `models/`:
 
 ```bash
 mkdir -p models
 cp /pfad/zu/deinem/best_model.pt models/best_model.pt
-```
-
-*(Optional)* Falls du zusätzlich ein kompatibles Decision-Modell (mit passender Modus-Anzahl `K`) verwenden möchtest:
-
-```bash
 cp /pfad/zu/deinem/best_decision.pt models/best_decision.pt
 ```
 
-> **Hinweis:** `models/` und `*.pt` stehen in `.gitignore` und werden nicht versehentlich mit committed.
+> **Hinweise:**
+> - Das Decision-Modell muss dieselbe Modus-Anzahl `K` wie das MTR-Modell besitzen (z. B. beide `K=6` oder beide `K=8`), sonst wird es beim Start automatisch übersprungen.
+> - `models/` und `*.pt` stehen in `.gitignore` und werden nicht versehentlich mit committed.
 
 ### 3. Docker-Image bauen
 
-Das Build-Skript bäckt deine angegebene Modelldatei direkt in das CUDA-Image ein:
-
-```bash
-./build_inference_docker.sh --mtr-checkpoint models/best_model.pt
-```
-
-Mit optionalem Decision-Modell und eigenem Image-Tag:
+Das Build-Skript bäckt deine angegebenen Modelldateien direkt in das CUDA-Image ein:
 
 ```bash
 ./build_inference_docker.sh \
   --tag enshuu-neo-inference:latest \
   --mtr-checkpoint models/best_model.pt \
   --decision-checkpoint models/best_decision.pt
+```
+
+Ohne Decision-Modell (nur MTR-Vorhersagen):
+
+```bash
+./build_inference_docker.sh --mtr-checkpoint models/best_model.pt
 ```
 
 Alternativ direkt über `docker build`:
@@ -63,10 +60,11 @@ DOCKER_BUILDKIT=1 docker build \
   -f Dockerfile.inference \
   -t enshuu-neo-inference:latest \
   --build-arg MTR_CHECKPOINT_SRC=models/best_model.pt \
+  --build-arg DECISION_CHECKPOINT_SRC=models/best_decision.pt \
   .
 ```
 
-*(Wenn im lokalen Workspace trainierte `checkpoints*/best_model.pt` vorhanden sind, wählt `./build_inference_docker.sh` ohne `--mtr-checkpoint` automatisch das beste Modell anhand von `val_metrics['minADE6@5s']` aus.)*
+*(Ohne `--build-arg DECISION_CHECKPOINT_SRC=...` wird das Image nur mit dem MTR-Modell gebaut. Wenn im lokalen Workspace trainierte `checkpoints*/best_model.pt` bzw. `checkpoints_decision*/best_decision.pt` vorhanden sind, wählt `./build_inference_docker.sh` ohne Argumente automatisch das beste Modell aus.)*
 
 ### 4. Container mit CUDA starten
 
@@ -94,7 +92,7 @@ with EnshuuPythonClient(host='127.0.0.1', port=19420) as c:
 "
 ```
 
-Erwartete Ausgabe bei aktiver GPU: `'cuda_active': 1`.
+Erwartete Ausgabe bei aktiver GPU: `'cuda_active': 1` (sowie `'decision_loaded': 1`, sofern ein kompatibles Decision-Modell eingebacken wurde).
 
 ---
 
